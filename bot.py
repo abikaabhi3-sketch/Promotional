@@ -32,7 +32,6 @@ WEBAPP_URL = "https://manipurikhudolcom.blogspot.com"
 APK_DOWNLOAD_URL = "https://github.com/abikaabhi3-sketch/NingthibiLeikol.App/releases/download/V3.2/NingthibiLeikol.apk"
 UNLOCK_CHANNEL_URL = "https://t.me/+4ZhQCMSJ2jNlOTg1"
 
-# Render automatically sets RENDER_EXTERNAL_URL (e.g., https://your-app.onrender.com)
 RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 
 # =========================================================
@@ -56,7 +55,6 @@ COOLDOWN_SECONDS = 2
 
 
 def cleanup_memory():
-    """Keep memory footprint tiny so Render never runs out of resources."""
     if len(last_messages) > MAX_CACHE_SIZE:
         last_messages.clear()
     if len(media_toggle) > MAX_CACHE_SIZE:
@@ -68,7 +66,7 @@ def cleanup_memory():
 
 
 # =========================================================
-# PREMIUM WEB INSTALLER UI (FLASK WEB SERVER)
+# PREMIUM WEB INSTALLER UI (WITH TELEGRAM OPENLINK FIX)
 # =========================================================
 web_app = Flask(__name__)
 
@@ -83,7 +81,7 @@ INSTALLER_HTML = """
     <style>
         :root {
             --bg-dark: #090b10;
-            --card-bg: rgba(20, 25, 38, 0.85);
+            --card-bg: rgba(20, 25, 38, 0.88);
             --accent: #6366f1;
             --accent-glow: rgba(99, 102, 241, 0.45);
             --success: #10b981;
@@ -185,7 +183,7 @@ INSTALLER_HTML = """
             text-decoration: none;
             transition: transform 0.15s ease, box-shadow 0.2s ease;
         }
-        .btn:active { transform: scale(0.98); }
+        .btn:active { transform: scale(0.97); }
         .btn-primary {
             background: linear-gradient(135deg, #6366f1, #4f46e5);
             color: #fff;
@@ -241,13 +239,13 @@ INSTALLER_HTML = """
             </div>
         </div>
 
-        <a href="{{ apk_url }}" id="downloadingBtn" class="btn btn-primary">
-            ⏳ Downloading APK...
-        </a>
+        <button type="button" id="downloadingBtn" class="btn btn-primary" onclick="triggerApkDownload()">
+            ⏳ Preparing APK...
+        </button>
 
-        <a href="{{ apk_url }}" id="installNowBtn" class="btn btn-install">
+        <button type="button" id="installNowBtn" class="btn btn-install" onclick="triggerApkDownload()">
             📲 Install App Now (v3.2)
-        </a>
+        </button>
 
         <div class="steps-box" id="installSteps">
             <strong>✅ Download Started! How to Install:</strong>
@@ -258,9 +256,10 @@ INSTALLER_HTML = """
     </div>
 
     <script>
-        if (window.Telegram && window.Telegram.WebApp) {
-            window.Telegram.WebApp.ready();
-            window.Telegram.WebApp.expand();
+        const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+        if (tg) {
+            tg.ready();
+            tg.expand();
         }
 
         const apkUrl = "{{ apk_url }}";
@@ -271,9 +270,19 @@ INSTALLER_HTML = """
         const installNowBtn = document.getElementById("installNowBtn");
         const installSteps = document.getElementById("installSteps");
 
+        function triggerApkDownload() {
+            // Use Telegram's native external downloader bridge so Android downloads the APK properly
+            if (tg && typeof tg.openLink === "function") {
+                tg.openLink(apkUrl, { try_instant_view: false });
+            } else {
+                window.open(apkUrl, "_blank");
+                window.location.href = apkUrl;
+            }
+        }
+
         let progress = 0;
         const timer = setInterval(() => {
-            progress += Math.floor(Math.random() * 14) + 8;
+            progress += Math.floor(Math.random() * 16) + 10;
             if (progress >= 100) {
                 progress = 100;
                 clearInterval(timer);
@@ -286,14 +295,14 @@ INSTALLER_HTML = """
                 installNowBtn.style.display = "flex";
                 installSteps.style.display = "block";
 
-                // Automatically trigger APK download
-                window.location.href = apkUrl;
+                // Auto-trigger download once progress hits 100%
+                triggerApkDownload();
             } else {
                 progressBar.style.width = progress + "%";
                 percentText.innerText = progress + "%";
-                if (progress > 40) statusText.innerText = "Downloading NingthibiLeikol.apk...";
+                if (progress > 40) statusText.innerText = "Verifying NingthibiLeikol.apk...";
             }
-        }, 220);
+        }, 200);
     </script>
 </body>
 </html>
@@ -526,7 +535,6 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
             dm_text, dm_keyboard = get_unlock_dm_content(user_name, is_private=True)
 
             try:
-                # 1. Send Direct Private Message (DM) with Join Unlock & Download App
                 await context.bot.send_message(
                     chat_id=user.id,
                     text=dm_text,
@@ -536,7 +544,6 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
                 logger.info("Sent unlock DM to user %s after adding bot to %s", user.id, chat.id)
 
             except Exception as dm_error:
-                # 2. Fallback if user never started bot in DM
                 logger.warning("DM blocked for user %s (%s). Sending group fallback.", user.id, dm_error)
                 add_to_group_url = f"https://t.me/{context.bot.username}?startgroup=unlock"
                 installer_url = get_installer_url()
@@ -612,7 +619,6 @@ async def handle_user_locked_unlock(update: Update, context: ContextTypes.DEFAUL
 # COMMAND & MESSAGE HANDLERS
 # =========================================================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Always reply with the main media message on /start (even after unlock)
     await send_media(update, context)
 
 
