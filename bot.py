@@ -2,7 +2,7 @@ import logging
 import os
 import threading
 import time
-from flask import Flask, render_template_string
+from flask import Flask
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -32,8 +32,6 @@ WEBAPP_URL = "https://manipurikhudolcom.blogspot.com"
 APK_DOWNLOAD_URL = "https://github.com/abikaabhi3-sketch/NingthibiLeikol.App/releases/download/V3.2/NingthibiLeikol.apk"
 UNLOCK_CHANNEL_URL = "https://t.me/+4ZhQCMSJ2jNlOTg1"
 
-RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-
 # =========================================================
 # LOGGING (CONSOLE ONLY - ZERO DISK STORAGE USED)
 # =========================================================
@@ -44,13 +42,14 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # =========================================================
-# BOUNDED IN-MEMORY CACHE (PREVENTS RAM & STORAGE BLOAT)
+# BOUNDED IN-MEMORY CACHE (ZERO STORAGE LEAK)
 # =========================================================
 MAX_CACHE_SIZE = 5000
 last_messages = {}
 media_toggle = {}
 user_cooldown = {}
 unlocked_users = set()
+cached_apk_file_id = None  # Telegram cloud file_id cache (instant delivery, 0 server disk)
 COOLDOWN_SECONDS = 2
 
 
@@ -66,257 +65,14 @@ def cleanup_memory():
 
 
 # =========================================================
-# PREMIUM WEB INSTALLER UI (WITH TELEGRAM OPENLINK FIX)
+# DUMMY WEB SERVER FOR RENDER (FREE TIER)
 # =========================================================
 web_app = Flask(__name__)
-
-INSTALLER_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Ningthibi Leikol App — Official Installer</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <style>
-        :root {
-            --bg-dark: #090b10;
-            --card-bg: rgba(20, 25, 38, 0.88);
-            --accent: #6366f1;
-            --accent-glow: rgba(99, 102, 241, 0.45);
-            --success: #10b981;
-            --success-glow: rgba(16, 185, 129, 0.4);
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-        }
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-        body {
-            background: radial-gradient(circle at top, #171e31 0%, var(--bg-dark) 75%);
-            color: var(--text-main);
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 18px;
-        }
-        .container {
-            width: 100%;
-            max-width: 410px;
-            background: var(--card-bg);
-            backdrop-filter: blur(20px);
-            -webkit-backdrop-filter: blur(20px);
-            border: 1px solid rgba(255, 255, 255, 0.09);
-            border-radius: 26px;
-            padding: 28px 22px;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.75);
-            text-align: center;
-        }
-        .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: rgba(16, 185, 129, 0.14);
-            color: #34d399;
-            border: 1px solid rgba(16, 185, 129, 0.3);
-            padding: 5px 12px;
-            border-radius: 999px;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            text-transform: uppercase;
-            margin-bottom: 18px;
-        }
-        .app-icon {
-            width: 82px;
-            height: 82px;
-            margin: 0 auto 16px;
-            border-radius: 22px;
-            background: linear-gradient(135deg, #6366f1, #ec4899);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 38px;
-            box-shadow: 0 12px 28px var(--accent-glow);
-        }
-        h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.3px; margin-bottom: 4px; }
-        .subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 20px; }
-        .meta-grid {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 8px;
-            background: rgba(15, 23, 42, 0.6);
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-radius: 16px;
-            padding: 12px 8px;
-            margin-bottom: 22px;
-        }
-        .meta-item span { display: block; font-size: 11px; color: var(--text-muted); }
-        .meta-item strong { font-size: 13px; color: #e2e8f0; margin-top: 2px; display: block; }
-        .progress-wrapper { margin-bottom: 20px; text-align: left; }
-        .progress-header { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #cbd5e1; }
-        .progress-track {
-            width: 100%;
-            height: 10px;
-            background: rgba(255, 255, 255, 0.08);
-            border-radius: 999px;
-            overflow: hidden;
-        }
-        .progress-bar {
-            width: 0%;
-            height: 100%;
-            background: linear-gradient(90deg, #6366f1, #38bdf8, #10b981);
-            border-radius: 999px;
-            transition: width 0.25s ease;
-        }
-        .btn {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-            width: 100%;
-            padding: 15px 18px;
-            border-radius: 16px;
-            border: none;
-            font-size: 15px;
-            font-weight: 700;
-            cursor: pointer;
-            text-decoration: none;
-            transition: transform 0.15s ease, box-shadow 0.2s ease;
-        }
-        .btn:active { transform: scale(0.97); }
-        .btn-primary {
-            background: linear-gradient(135deg, #6366f1, #4f46e5);
-            color: #fff;
-            box-shadow: 0 10px 25px var(--accent-glow);
-        }
-        .btn-install {
-            display: none;
-            background: linear-gradient(135deg, #10b981, #059669);
-            color: #fff;
-            box-shadow: 0 10px 25px var(--success-glow);
-            animation: pulse 1.8s infinite;
-        }
-        @keyframes pulse {
-            0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
-            70% { box-shadow: 0 0 0 12px rgba(16, 185, 129, 0); }
-            100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-        }
-        .steps-box {
-            display: none;
-            margin-top: 18px;
-            background: rgba(16, 185, 129, 0.08);
-            border: 1px solid rgba(16, 185, 129, 0.25);
-            border-radius: 16px;
-            padding: 14px;
-            text-align: left;
-            font-size: 12.5px;
-            line-height: 1.55;
-            color: #d1fae5;
-        }
-        .steps-box strong { color: #6ee7b7; display: block; margin-bottom: 4px; font-size: 13px; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="badge">✔ Verified Official Release</div>
-        <div class="app-icon">👑</div>
-        <h1>Ningthibi Leikol</h1>
-        <p class="subtitle">Manipur New Local Special • Fast & Ad-Free App</p>
-
-        <div class="meta-grid">
-            <div class="meta-item"><span>Version</span><strong>v3.2 Pro</strong></div>
-            <div class="meta-item"><span>Platform</span><strong>Android APK</strong></div>
-            <div class="meta-item"><span>License</span><strong>100% Free</strong></div>
-        </div>
-
-        <div class="progress-wrapper">
-            <div class="progress-header">
-                <span id="statusText">Preparing secure package...</span>
-                <span id="percentText">0%</span>
-            </div>
-            <div class="progress-track">
-                <div class="progress-bar" id="progressBar"></div>
-            </div>
-        </div>
-
-        <button type="button" id="downloadingBtn" class="btn btn-primary" onclick="triggerApkDownload()">
-            ⏳ Preparing APK...
-        </button>
-
-        <button type="button" id="installNowBtn" class="btn btn-install" onclick="triggerApkDownload()">
-            📲 Install App Now (v3.2)
-        </button>
-
-        <div class="steps-box" id="installSteps">
-            <strong>✅ Download Started! How to Install:</strong>
-            1. Open your phone's <b>Downloads</b> or Notification bar.<br>
-            2. Tap on <b>NingthibiLeikol.apk</b>.<br>
-            3. Tap <b>Install</b> (Allow "Unknown Sources" if prompted).
-        </div>
-    </div>
-
-    <script>
-        const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-        if (tg) {
-            tg.ready();
-            tg.expand();
-        }
-
-        const apkUrl = "{{ apk_url }}";
-        const progressBar = document.getElementById("progressBar");
-        const percentText = document.getElementById("percentText");
-        const statusText = document.getElementById("statusText");
-        const downloadingBtn = document.getElementById("downloadingBtn");
-        const installNowBtn = document.getElementById("installNowBtn");
-        const installSteps = document.getElementById("installSteps");
-
-        function triggerApkDownload() {
-            // Use Telegram's native external downloader bridge so Android downloads the APK properly
-            if (tg && typeof tg.openLink === "function") {
-                tg.openLink(apkUrl, { try_instant_view: false });
-            } else {
-                window.open(apkUrl, "_blank");
-                window.location.href = apkUrl;
-            }
-        }
-
-        let progress = 0;
-        const timer = setInterval(() => {
-            progress += Math.floor(Math.random() * 16) + 10;
-            if (progress >= 100) {
-                progress = 100;
-                clearInterval(timer);
-
-                progressBar.style.width = "100%";
-                percentText.innerText = "100%";
-                statusText.innerText = "Ready to Install!";
-
-                downloadingBtn.style.display = "none";
-                installNowBtn.style.display = "flex";
-                installSteps.style.display = "block";
-
-                // Auto-trigger download once progress hits 100%
-                triggerApkDownload();
-            } else {
-                progressBar.style.width = progress + "%";
-                percentText.innerText = progress + "%";
-                if (progress > 40) statusText.innerText = "Verifying NingthibiLeikol.apk...";
-            }
-        }, 200);
-    </script>
-</body>
-</html>
-"""
 
 
 @web_app.route("/")
 def home():
-    return "Ningthibi Leikol Bot is running smoothly!"
-
-
-@web_app.route("/install")
-def install_page():
-    return render_template_string(INSTALLER_HTML, apk_url=APK_DOWNLOAD_URL)
+    return "Ningthibi Leikol Bot is alive and running smoothly!"
 
 
 def run_web():
@@ -334,40 +90,31 @@ Manipur New Local Special Free — Loi yengba yarabne, apamba khudingmak ywrabne
 👇 <b>Tap the buttons below to watch or install:</b>"""
 
 
-def get_installer_url() -> str:
-    if RENDER_APP_URL:
-        return f"{RENDER_APP_URL}/install"
-    return APK_DOWNLOAD_URL
-
-
 # =========================================================
 # GROUP & PRIVATE CHAT COMPATIBLE BUTTONS
 # =========================================================
 def main_buttons(bot_username: str, is_private: bool = True):
     add_to_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
-    installer_url = get_installer_url()
 
     if is_private:
         webapp_button = InlineKeyboardButton(
             "🌐 WebApp",
             web_app=WebAppInfo(url=WEBAPP_URL),
         )
-        install_button = InlineKeyboardButton(
-            "📲 Install App",
-            web_app=WebAppInfo(url=installer_url),
-        )
     else:
         webapp_button = InlineKeyboardButton(
             "🌐 WebApp",
             url=WEBAPP_URL,
         )
-        install_button = InlineKeyboardButton(
-            "📲 Install App",
-            url=installer_url,
-        )
 
     keyboard = [
-        [webapp_button, install_button],
+        [
+            webapp_button,
+            InlineKeyboardButton(
+                "📲 Install App",
+                callback_data="install_apk",
+            ),
+        ],
         [
             InlineKeyboardButton(
                 "🔓 Share & Unlock",
@@ -381,24 +128,17 @@ def main_buttons(bot_username: str, is_private: bool = True):
 # =========================================================
 # UNLOCK SUCCESS MESSAGE & BUTTONS (ENGLISH + MANIPURI)
 # =========================================================
-def get_unlock_dm_content(user_name: str, is_private: bool = True):
-    installer_url = get_installer_url()
+def get_unlock_dm_content(user_name: str):
     text = (
         f"🎉 <b>Congratulations {user_name}!</b>\n\n"
         "✅ Group ta bot add toubirakpagi thagatchari! Nanggi VIP Special Access unlock tourabni.\n"
-        "🔓 <i>Your exclusive access is now unlocked. Join the channel or install the app below:</i>"
-    )
-
-    install_btn = (
-        InlineKeyboardButton("📲 Download App", web_app=WebAppInfo(url=installer_url))
-        if is_private
-        else InlineKeyboardButton("📲 Download App", url=installer_url)
+        "🔓 <i>Your exclusive access is now unlocked. Join the channel or install the app directly below:</i>"
     )
 
     keyboard = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🔓 Join Unlock", url=UNLOCK_CHANNEL_URL)],
-            [install_btn],
+            [InlineKeyboardButton("📲 Download App", callback_data="install_apk")],
         ]
     )
     return text, keyboard
@@ -417,6 +157,70 @@ async def delete_old(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         logger.debug("Could not delete old message in %s: %s", chat_id, error)
     finally:
         last_messages.pop(chat_id, None)
+
+
+# =========================================================
+# DIRECT IN-CHAT APK INSTALLER (NO BROWSER, INSTANT INSTALL)
+# =========================================================
+async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global cached_apk_file_id
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    chat_id = query.message.chat_id
+    await query.answer("📲 Sending Ningthibi Leikol App directly in chat...", show_alert=False)
+
+    apk_caption = (
+        "✅ <b>Ningthibi Leikol App (v3.2)</b>\n\n"
+        "📲 <b>How to Install / Install toubagi mawong:</b>\n"
+        "1️⃣ Tap on the <b>NingthibiLeikol_v3.2.apk</b> file above.\n"
+        "2️⃣ Tap <b>Install</b> to install directly on your phone (No browser needed)!"
+    )
+
+    # 1. If already cached on Telegram servers, send instantly in 0.5 seconds
+    if cached_apk_file_id:
+        try:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=cached_apk_file_id,
+                caption=apk_caption,
+                parse_mode="HTML",
+            )
+            return
+        except Exception as cache_err:
+            logger.warning("Cached file_id expired, re-fetching: %s", cache_err)
+            cached_apk_file_id = None
+
+    # 2. First-time fetch from GitHub directly to Telegram servers (0 Render disk used)
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="⏳ <b>Preparing Ningthibi Leikol v3.2 APK (21.7 MB)...</b>\n<i>Ngaihak ngaijakho, chat ta direct tharaklagani...</i>",
+        parse_mode="HTML",
+    )
+
+    try:
+        sent_doc = await context.bot.send_document(
+            chat_id=chat_id,
+            document=APK_DOWNLOAD_URL,
+            filename="NingthibiLeikol_v3.2.apk",
+            caption=apk_caption,
+            parse_mode="HTML",
+        )
+        if sent_doc and sent_doc.document:
+            cached_apk_file_id = sent_doc.document.file_id
+        await status_msg.delete()
+
+    except Exception as error:
+        logger.error("Direct APK send failed: %s", error)
+        fallback_btn = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⬇️ Direct Download APK", url=APK_DOWNLOAD_URL)]]
+        )
+        await status_msg.edit_text(
+            "⚠️ <b>Server busy. Tap below to download directly:</b>",
+            parse_mode="HTML",
+            reply_markup=fallback_btn,
+        )
 
 
 # =========================================================
@@ -532,7 +336,7 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
             unlocked_users.add(user.id)
             user_name = user.first_name or "Friend"
             mention = f'<a href="tg://user?id={user.id}">{user_name}</a>'
-            dm_text, dm_keyboard = get_unlock_dm_content(user_name, is_private=True)
+            dm_text, dm_keyboard = get_unlock_dm_content(user_name)
 
             try:
                 await context.bot.send_message(
@@ -546,7 +350,6 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
             except Exception as dm_error:
                 logger.warning("DM blocked for user %s (%s). Sending group fallback.", user.id, dm_error)
                 add_to_group_url = f"https://t.me/{context.bot.username}?startgroup=unlock"
-                installer_url = get_installer_url()
 
                 fallback_keyboard = InlineKeyboardMarkup(
                     [
@@ -559,7 +362,7 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
                         [
                             InlineKeyboardButton(
                                 "📲 Download App",
-                                url=installer_url,
+                                callback_data="install_apk",
                             ),
                             InlineKeyboardButton(
                                 "➕ Share & Unlock",
@@ -595,7 +398,7 @@ async def handle_user_locked_unlock(update: Update, context: ContextTypes.DEFAUL
     if clicker.id == target_user_id or clicker.id in unlocked_users:
         await query.answer("🔓 Access Unlocked! Sending your link...", show_alert=False)
         try:
-            dm_text, dm_keyboard = get_unlock_dm_content(clicker.first_name or "Friend", is_private=True)
+            dm_text, dm_keyboard = get_unlock_dm_content(clicker.first_name or "Friend")
             await context.bot.send_message(
                 chat_id=clicker.id,
                 text=dm_text,
@@ -636,11 +439,12 @@ def main():
 
     app.add_handler(ChatMemberHandler(track_bot_added_to_group, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(handle_apk_install, pattern="^install_apk$"))
     app.add_handler(CallbackQueryHandler(handle_user_locked_unlock, pattern="^user_unlock:"))
     app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, all_reply))
 
     print("================================")
-    print("ENHANCED BOT & INSTALLER RUNNING")
+    print("BOT IS RUNNING (IN-CHAT APK)")
     print("================================")
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -648,3 +452,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
