@@ -9,10 +9,11 @@ from telegram import (
     Update,
     WebAppInfo,
 )
-from telegram.constants import ChatType
+from telegram.constants import ChatMemberStatus, ChatType
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -42,7 +43,7 @@ VIDEO_URL = "https://collectionstorage-collection-streamer.hf.space/153/video-20
 
 WEBAPP_URL = "https://manipurikhudolcom.blogspot.com"
 APK_DOWNLOAD_URL = "https://github.com/abikaabhi3-sketch/NingthibiLeikol.App/releases/download/V3.2/NingthibiLeikol.apk"
-SHARE_LINK = "https://t.me/+4ZhQCMSJ2jNlOTg1"
+UNLOCK_CHANNEL_URL = "https://t.me/+4ZhQCMSJ2jNlOTg1"
 
 # =========================================================
 # LOGGING
@@ -59,6 +60,7 @@ logger = logging.getLogger(__name__)
 last_messages = {}
 media_toggle = {}
 user_cooldown = {}
+unlocked_users = set()  # Jin users ne group add karke unlock kar liya hai
 COOLDOWN_SECONDS = 2
 
 CAPTION_TEXT = """Hello {mention} 👋
@@ -70,11 +72,9 @@ Manipur New Local Special Free Loi yengba yarabne apmba khudingmk ywrabne ✅ �
 # =========================================================
 # GROUP & PRIVATE CHAT COMPATIBLE BUTTONS
 # =========================================================
-def main_buttons(is_private: bool = True):
-    share_text = "Manipur New Local Special Free Loi yengba yarabne! Join now 👇"
-    encoded_share_url = f"https://t.me/share/url?url={SHARE_LINK}&text={share_text}"
+def main_buttons(bot_username: str, is_private: bool = True):
+    add_to_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
 
-    # Private chat mein Mini App (WebAppInfo), Group mein standard URL button
     if is_private:
         webapp_button = InlineKeyboardButton(
             "🌐 WebApp",
@@ -97,11 +97,26 @@ def main_buttons(is_private: bool = True):
         [
             InlineKeyboardButton(
                 "🔓 Share & Unlock",
-                url=encoded_share_url,
+                url=add_to_group_url,
             )
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
+
+# =========================================================
+# UNLOCK MESSAGE & BUTTON BUILDER
+# =========================================================
+def get_unlock_dm_content(user_name: str):
+    text = (
+        f"🎉 <b>Congratulations {user_name}!</b>\n\n"
+        "✅ Aapne bot ko group mein successfully add kar diya hai!\n"
+        "🔓 Aapka VIP Special Access unlock ho gaya hai.\n\n"
+        "👇 <b>Niche diye gaye button par click karke channel join karein:</b>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔓 Join Unlock", url=UNLOCK_CHANNEL_URL)]]
+    )
+    return text, keyboard
 
 # =========================================================
 # DELETE PREVIOUS BOT MESSAGE
@@ -143,7 +158,7 @@ async def send_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await delete_old(chat_id, context)
 
     current_media = media_toggle.get(chat_id, "image")
-    buttons = main_buttons(is_private=is_private)
+    buttons = main_buttons(bot_username=context.bot.username, is_private=is_private)
     message = None
 
     if current_media == "image":
@@ -208,6 +223,113 @@ async def send_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     last_messages[chat_id] = message.message_id
 
 # =========================================================
+# AUTO-DETECT WHEN USER ADDS BOT TO ANOTHER GROUP
+# =========================================================
+async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    result = update.my_chat_member
+    if not result:
+        return
+
+    chat = result.chat
+    user = result.from_user
+    old_status = result.old_chat_member.status
+    new_status = result.new_chat_member.status
+
+    # Check if bot was newly added to a Group or Supergroup
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        was_not_member = old_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
+        is_now_member = new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
+
+        if was_not_member and is_now_member and user and not user.is_bot:
+            unlocked_users.add(user.id)
+            user_name = user.first_name or "Friend"
+            mention = f'<a href="tg://user?id={user.id}">{user_name}</a>'
+            dm_text, dm_keyboard = get_unlock_dm_content(user_name)
+
+            try:
+                # 1. Try sending Direct Private Message (DM) to the user
+                await context.bot.send_message(
+                    chat_id=user.id,
+                    text=dm_text,
+                    parse_mode="HTML",
+                    reply_markup=dm_keyboard,
+                )
+                logger.info("Sent unlock DM to user %s after adding bot to %s", user.id, chat.id)
+
+            except Exception as dm_error:
+                # 2. FALLBACK SAFETY: User has never started the bot in DM
+                logger.warning("DM blocked for user %s (%s). Sending group fallback.", user.id, dm_error)
+                add_to_group_url = f"https://t.me/{context.bot.username}?startgroup=unlock"
+
+                fallback_keyboard = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"🔓 Join Unlock ({user_name} Only)",
+                                callback_data=f"user_unlock:{user.id}",
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                "➕ Share & Unlock (Add to Group)",
+                                url=add_to_group_url,
+                            )
+                        ],
+                    ]
+                )
+
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=(
+                        f"🎉 <b>Thank you {mention}!</b>\n\n"
+                        "✅ Group mein bot add karne ke liye shukriya! Aapka link unlock ho gaya hai.\n"
+                        "⚠️ <i>Aapka DM band hone ke karan niche button par click karke apna link lein (Sirf aapke liye):</i>"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=fallback_keyboard,
+                )
+
+# =========================================================
+# USER-LOCKED FALLBACK CALLBACK HANDLER
+# =========================================================
+async def handle_user_locked_unlock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    clicker = query.from_user
+    target_user_id = int(query.data.split(":")[1])
+
+    # Check if the person clicking is the exact user who added the bot
+    if clicker.id == target_user_id or clicker.id in unlocked_users:
+        await query.answer(
+            "🔓 Link Unlocked! Click to Join 👇",
+            show_alert=False,
+        )
+        # Try DM first or reply with private-visible link alert + button
+        try:
+            dm_text, dm_keyboard = get_unlock_dm_content(clicker.first_name or "Friend")
+            await context.bot.send_message(
+                chat_id=clicker.id,
+                text=dm_text,
+                parse_mode="HTML",
+                reply_markup=dm_keyboard,
+            )
+        except Exception:
+            # Show direct URL inside pop-up alert if DM is still closed
+            await query.answer(
+                f"🔓 Join Unlock Link:\n{UNLOCK_CHANNEL_URL}\n\n(Is link ko copy ya open karein)",
+                show_alert=True,
+            )
+    else:
+        # Other user clicked the button -> Show warning & instruct them to add bot to a group
+        await query.answer(
+            "🔒 Yeh Unlock Button sirf us user ke liye hai jisne bot ko group mein add kiya hai!\n\n"
+            "👉 Apna link unlock karne ke liye niche 'Share & Unlock' par click karke bot ko kisi doosre group mein add karein.",
+            show_alert=True,
+        )
+
+# =========================================================
 # DIRECT IN-CHAT APK INSTALLER HANDLER
 # =========================================================
 async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -251,6 +373,18 @@ async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # COMMAND & MESSAGE HANDLERS
 # =========================================================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Agar user group mein add karne ke baad bot ko /start karta hai aur already unlocked hai
+    if update.effective_chat and update.effective_chat.type == ChatType.PRIVATE:
+        user = update.effective_user
+        if user and user.id in unlocked_users:
+            dm_text, dm_keyboard = get_unlock_dm_content(user.first_name or "Friend")
+            await update.message.reply_text(
+                dm_text,
+                parse_mode="HTML",
+                reply_markup=dm_keyboard,
+            )
+            return
+
     await send_media(update, context)
 
 async def all_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -265,8 +399,12 @@ def main():
 
     app = ApplicationBuilder().token(TOKEN).build()
 
+    # Track when bot is added to any group
+    app.add_handler(ChatMemberHandler(track_bot_added_to_group, ChatMemberHandler.MY_CHAT_MEMBER))
+
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(handle_apk_install, pattern="^install_apk$"))
+    app.add_handler(CallbackQueryHandler(handle_user_locked_unlock, pattern="^user_unlock:"))
     app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, all_reply))
 
     print("================================")
