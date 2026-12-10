@@ -49,8 +49,8 @@ last_messages = {}
 media_toggle = {}
 user_cooldown = {}
 unlocked_users = set()
-cached_apk_file_id = None  # Telegram cloud file_id cache (instant delivery, 0 server disk)
-COOLDOWN_SECONDS = 2
+cached_apk_file_id = None
+COOLDOWN_SECONDS = 1  # Fast response for back-to-back messages/links/media
 
 
 def cleanup_memory():
@@ -178,7 +178,6 @@ async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "2️⃣ Tap <b>Install</b> to install directly on your phone (No browser needed)!"
     )
 
-    # 1. If already cached on Telegram servers, send instantly in 0.5 seconds
     if cached_apk_file_id:
         try:
             await context.bot.send_document(
@@ -192,7 +191,6 @@ async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE)
             logger.warning("Cached file_id expired, re-fetching: %s", cache_err)
             cached_apk_file_id = None
 
-    # 2. First-time fetch from GitHub directly to Telegram servers (0 Render disk used)
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
         text="⏳ <b>Preparing Ningthibi Leikol v3.2 APK (21.7 MB)...</b>\n<i>Ngaihak ngaijakho, chat ta direct tharaklagani...</i>",
@@ -224,27 +222,39 @@ async def handle_apk_install(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 # =========================================================
-# SEND MAIN REPLY (IMAGE / VIDEO WITH FALLBACKS)
+# SEND MAIN REPLY (ALL USERS, BOTS, URLS, IMAGES, VIDEOS)
 # =========================================================
 async def send_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user and update.effective_user.is_bot:
+    if not update.effective_chat or not update.effective_message:
         return
-    if not update.effective_chat:
+
+    user = update.effective_user
+
+    # Ignore ONLY this bot's own messages to prevent an infinite loop
+    if user and user.id == context.bot.id:
         return
 
     cleanup_memory()
 
     chat_id = update.effective_chat.id
     is_private = update.effective_chat.type == ChatType.PRIVATE
-    user = update.effective_user
 
+    # Anti-flood protection (1 second gap per chat)
     now = time.time()
     if now - user_cooldown.get(chat_id, 0) < COOLDOWN_SECONDS:
         return
     user_cooldown[chat_id] = now
 
-    name = user.first_name or "Friend" if user else "Friend"
-    mention = f'<a href="tg://user?id={user.id}">{name}</a>' if user else "Friend"
+    # Handle normal users, other bots, channel posts, or anonymous admins safely
+    if user:
+        name = user.first_name or "Friend"
+        mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+    elif update.effective_message.sender_chat:
+        chat_title = update.effective_message.sender_chat.title or "Member"
+        mention = f"<b>{chat_title}</b>"
+    else:
+        mention = "<b>Friend</b>"
+
     caption = CAPTION_TEXT.format(mention=mention)
 
     await delete_old(chat_id, context)
@@ -332,7 +342,7 @@ async def track_bot_added_to_group(update: Update, context: ContextTypes.DEFAULT
         was_not_member = old_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
         is_now_member = new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
 
-        if was_not_member and is_now_member and user and not user.is_bot:
+        if was_not_member and is_now_member and user and user.id != context.bot.id:
             unlocked_users.add(user.id)
             user_name = user.first_name or "Friend"
             mention = f'<a href="tg://user?id={user.id}">{user_name}</a>'
@@ -444,7 +454,7 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, all_reply))
 
     print("================================")
-    print("BOT IS RUNNING (IN-CHAT APK)")
+    print("BOT IS RUNNING (ALL MESSAGES)")
     print("================================")
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -452,4 +462,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+            
