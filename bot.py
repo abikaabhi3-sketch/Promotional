@@ -59,8 +59,8 @@ BOT_CONFIG = {
 # =========================================================
 MAX_CACHE_SIZE = 5000
 
-FREE_VIDEOS = []
-PREMIUM_VIDEOS = []
+FREE_VIDEOS = []     # [{"file_id": str, "channel_msg_id": int|None, "caption": str, "bot_file_ids": {bot_id: file_id}}]
+PREMIUM_VIDEOS = []  # [{"file_id": str, "channel_msg_id": int|None, "caption": str, "bot_file_ids": {bot_id: file_id}}]
 USER_BOTS = {}       # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "mode": str}]}
 USER_STATES = {}     # {str(owner_user_id): {...}}
 RUNNING_TOKENS = set()
@@ -156,7 +156,7 @@ def generate_suggested_bot_identity(first_name: str, is_premium: bool = False):
 
 
 # =========================================================
-# DIRECT TELEGRAM BOT API ENGINE
+# DIRECT TELEGRAM BOT API ENGINE (JSON + IN-MEMORY STREAM RELAY)
 # =========================================================
 def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) -> dict:
     url = f"https://api.telegram.org/bot{token}/{method}"
@@ -188,6 +188,67 @@ async def tg_async(token: str, method: str, payload: dict = None, timeout: int =
     return await asyncio.to_thread(tg_call, token, method, payload, timeout)
 
 
+def relay_video_via_personal_bot_sync(
+    master_token: str,
+    personal_token: str,
+    master_file_id: str,
+    chat_id: int,
+    caption: str,
+    reply_markup: dict,
+) -> dict:
+    """
+    Streams the video in RAM from Master Bot's Telegram file URL and uploads it directly
+    through the User's Personal Bot token (0 bytes written to Render disk!).
+    This guarantees videos ALWAYS appear inside the User's Personal Bot chat, NEVER Master Bot!
+    """
+    try:
+        file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
+        if not file_info.get("ok"):
+            return file_info
+
+        file_path = file_info["result"]["file_path"]
+        download_url = f"https://api.telegram.org/file/bot{master_token}/{file_path}"
+
+        with urllib.request.urlopen(download_url, timeout=45) as dl_resp:
+            video_bytes = dl_resp.read()
+
+        boundary = f"----WebKitFormBoundary{random.randint(1000000000, 9999999999)}"
+        body_parts = []
+
+        fields = {
+            "chat_id": str(chat_id),
+            "caption": caption,
+            "parse_mode": "HTML",
+            "supports_streaming": "true",
+            "reply_markup": json.dumps(reply_markup),
+        }
+        for k, v in fields.items():
+            body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
+            body_parts.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+            body_parts.append(f"{v}\r\n".encode("utf-8"))
+
+        body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
+        body_parts.append(
+            b'Content-Disposition: form-data; name="video"; filename="reward_video.mp4"\r\n'
+            b"Content-Type: video/mp4\r\n\r\n"
+        )
+        body_parts.append(video_bytes)
+        body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+        multipart_body = b"".join(body_parts)
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{personal_token}/sendVideo",
+            data=multipart_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as up_resp:
+            return json.loads(up_resp.read().decode("utf-8"))
+    except Exception as err:
+        logger.error("RAM stream relay failed: %s", err)
+        return {"ok": False, "description": str(err)}
+
+
 def is_token_revoked_or_deleted(api_res: dict) -> bool:
     if api_res.get("ok"):
         return False
@@ -201,10 +262,6 @@ def is_token_revoked_or_deleted(api_res: dict) -> bool:
 
 
 async def backup_user_bot_to_channel(owner_id: int, bot_record: dict):
-    """
-    Saves a lightweight JSON backup in the Private Storage Channel so even if Render redeploys
-    and wipes /tmp, all users' Personal Bots survive restarts automatically!
-    """
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
         return
@@ -844,6 +901,27 @@ def build_main_keyboard(bot_username: str, is_private: bool = True, user_id: int
     return {"inline_keyboard": [[btn1, btn2], [btn3]]}
 
 
+def build_video_reward_keyboard(user_id: int, bot_username: str) -> dict:
+    """
+    Attached to EVERY reward video sent inside the user's Personal Bot:
+      - Row 1: [🌐 iOS WebApp] (https://manipurikhudolcom.blogspot.com) | [📲 Android App] (App Installer)
+      - Row 2: [➕ Unlock More] (Add Personal Bot to Group)
+    """
+    installer_url = get_installer_url(user_id, bot_username)
+    add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🌐 iOS WebApp", "web_app": {"url": "https://manipurikhudolcom.blogspot.com"}},
+                {"text": "📲 Android App", "web_app": {"url": installer_url}},
+            ],
+            [
+                {"text": "➕ Unlock More", "url": add_group_url},
+            ],
+        ]
+    }
+
+
 def build_free_unlock_keyboard(user_id: int, bot_username: str, is_private: bool = True) -> dict:
     installer_url = get_installer_url(user_id, bot_username)
     dl_btn = (
@@ -895,14 +973,6 @@ async def send_master_reward_card(
     is_premium_mode: bool = False,
     user_msg_id_to_delete: int = 0,
 ):
-    """
-    Deletes all previous messages in Master Bot private chat and sends ONLY ONE clean
-    'Successfully Unlocked Rewards' card with:
-      - [🔓 Join Unlock] -> opens https://t.me/+4ZhQCMSJ2jNlOTg1 (no bot username in label)
-      - [🔓 Unlock Access] -> opens user's Personal Created Bot
-      - [➕ Unlock More] -> adds Personal Bot to groups
-      - Bottom bar: [🔓 Unlock Access] [➕ Unlock More]
-    """
     await clear_previous_private_msgs(
         BOT_CONFIG["master_token"],
         MASTER_BOT_ID,
@@ -946,7 +1016,6 @@ async def send_master_reward_card(
     if r1.get("ok"):
         await track_private_msg(MASTER_BOT_ID, chat_id, r1["result"]["message_id"])
 
-    # Set persistent bottom keyboard silently by sending & deleting a tiny zero-width/status helper or attaching cleanly
     r2 = await tg_async(
         BOT_CONFIG["master_token"],
         "sendMessage",
@@ -965,9 +1034,14 @@ async def send_master_reward_card(
 
 
 # =========================================================
-# VIDEO REWARD DELIVERY ENGINE (WITH AUTO-RELOCK QUOTA)
+# PERSONAL-BOT ONLY VIDEO REWARD DELIVERY ENGINE
 # =========================================================
-async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tier: str = "free"):
+async def deliver_reward_videos(personal_token: str, user_id: int, bot_username: str, tier: str = "free"):
+    """
+    Delivers reward videos EXCLUSIVELY through the User's Personal Bot (`personal_token`),
+    NEVER through Master Bot! Attaches the 'Watch unlimited videos in one place' message
+    and 3 buttons ([🌐 iOS WebApp] [📲 Android App] / [➕ Unlock More]) to EVERY video.
+    """
     state = get_user_state(user_id)
     pool = FREE_VIDEOS if tier == "free" else PREMIUM_VIDEOS
     quota_key = "free_quota" if tier == "free" else "premium_quota"
@@ -976,7 +1050,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
 
     if not pool:
         await tg_async(
-            token,
+            personal_token,
             "sendMessage",
             {
                 "chat_id": user_id,
@@ -995,7 +1069,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
         save_db()
         relock_url = f"https://t.me/{bot_username}?startgroup=unlock"
         await tg_async(
-            token,
+            personal_token,
             "sendMessage",
             {
                 "chat_id": user_id,
@@ -1006,54 +1080,76 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": {
-                    "inline_keyboard": [[{"text": "➕ Unlock More Videos", "url": relock_url}]]
+                    "inline_keyboard": [[{"text": "➕ Unlock More", "url": relock_url}]]
                 },
             },
         )
         return
 
+    video_kb = build_video_reward_keyboard(user_id, bot_username)
     sent_count = 0
+
     while state[quota_key] > 0 and pool:
         vid_item = pool[state[idx_key] % len(pool)]
         state[idx_key] += 1
         state[quota_key] -= 1
         sent_count += 1
 
-        cap = vid_item.get("caption") or f"🎬 <b>{tier.title()} Special Video #{sent_count}</b>"
+        custom_cap = (vid_item.get("caption") or "").strip()
+        video_caption = (
+            f"{custom_cap}\n\n" if custom_cap else ""
+        ) + (
+            f"🎬 <b>{tier.title()} Reward Video #{sent_count}</b>\n\n"
+            "✨ <b>Watch unlimited videos in one place!</b>\n"
+            "👇 <i>Tap iOS WebApp or Android App below to watch full collection:</i>"
+        )
 
-        if BOT_CONFIG["storage_channel_id"] and vid_item.get("channel_msg_id"):
+        # 1. Check if this Personal Bot already has its own cached Telegram file_id for this video
+        bot_cache = vid_item.setdefault("bot_file_ids", {})
+        cached_p_file_id = bot_cache.get(bot_username)
+
+        if cached_p_file_id:
             res = await tg_async(
-                token,
-                "copyMessage",
+                personal_token,
+                "sendVideo",
                 {
                     "chat_id": user_id,
-                    "from_chat_id": int(BOT_CONFIG["storage_channel_id"]),
-                    "message_id": vid_item["channel_msg_id"],
-                    "caption": cap,
+                    "video": cached_p_file_id,
+                    "caption": video_caption,
                     "parse_mode": "HTML",
+                    "reply_markup": video_kb,
                 },
             )
             if res.get("ok"):
                 await asyncio.sleep(0.35)
                 continue
 
-        await tg_async(
+        # 2. Stream via RAM from Master Bot file_id and upload directly via Personal Bot token!
+        # (Never falls back to sending in Master Bot chat!)
+        relay_res = await asyncio.to_thread(
+            relay_video_via_personal_bot_sync,
             BOT_CONFIG["master_token"],
-            "sendVideo",
-            {
-                "chat_id": user_id,
-                "video": vid_item["file_id"],
-                "caption": cap,
-                "parse_mode": "HTML",
-            },
+            personal_token,
+            vid_item["file_id"],
+            user_id,
+            video_caption,
+            video_kb,
         )
+        if relay_res.get("ok"):
+            new_p_file_id = relay_res.get("result", {}).get("video", {}).get("file_id")
+            if new_p_file_id:
+                bot_cache[bot_username] = new_p_file_id
+                save_db()
+        else:
+            logger.warning("Could not deliver video #%s via @%s: %s", sent_count, bot_username, relay_res)
+
         await asyncio.sleep(0.35)
 
     state[unlocked_key] = False
     save_db()
     relock_url = f"https://t.me/{bot_username}?startgroup=unlock"
     await tg_async(
-        token,
+        personal_token,
         "sendMessage",
         {
             "chat_id": user_id,
@@ -1063,7 +1159,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
             ),
             "parse_mode": "HTML",
             "reply_markup": {
-                "inline_keyboard": [[{"text": "➕ Unlock More Videos", "url": relock_url}]]
+                "inline_keyboard": [[{"text": "➕ Unlock More", "url": relock_url}]]
             },
         },
     )
@@ -1297,6 +1393,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             "file_id": vid["file_id"],
             "channel_msg_id": channel_msg_id,
             "caption": msg.get("caption") or "",
+            "bot_file_ids": {},
         }
         if pending == "upload_free":
             FREE_VIDEOS.append(entry)
@@ -1515,7 +1612,6 @@ async def process_managed_bot_creation(update_obj: dict):
     new_bot_username = bot_data.get("username", "")
     new_bot_name = bot_data.get("first_name", "Personal Bot")
 
-    # Auto-delete the "You created ... Special bot for LOCAL UNLOCK to manage" service message
     if user_id and service_msg_id:
         await tg_async(
             BOT_CONFIG["master_token"],
@@ -1553,7 +1649,6 @@ async def process_managed_bot_creation(update_obj: dict):
     st["active_personal_token"] = new_token
     save_db()
 
-    # Backup to Storage Channel so Render redeploys never lose this bot!
     await backup_user_bot_to_channel(user_id, bot_rec)
 
     asyncio.create_task(
@@ -1727,7 +1822,6 @@ async def bot_polling_worker(
                 if not msg:
                     continue
 
-                # Auto-delete "You created ... Special bot" service message if it arrives separately
                 if "managed_bot_created" in msg:
                     await tg_async(token, "deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
                     continue
@@ -1917,6 +2011,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==================================================")
-    print("RAW MULTI-BOT ENGINE + CLEAN REWARD CARD STARTED")
+    print("RAW MULTI-BOT ENGINE + PERSONAL BOT VIDEO STREAM")
     print("==================================================")
     asyncio.run(async_main())
