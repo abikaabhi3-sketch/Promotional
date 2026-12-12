@@ -55,13 +55,13 @@ BOT_CONFIG = {
 }
 
 # =========================================================
-# IN-MEMORY + LIGHTWEIGHT STATE PERSISTENCE
+# IN-MEMORY + PERSISTENT DATABASE
 # =========================================================
 MAX_CACHE_SIZE = 5000
 
 FREE_VIDEOS = []
 PREMIUM_VIDEOS = []
-USER_BOTS = {}       # {str(user_id): [{"token": str, "username": str, "name": str, "mode": str}]}
+USER_BOTS = {}       # {str(user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "mode": str}]}
 USER_STATES = {}     # {str(user_id): {...}}
 RUNNING_TOKENS = set()
 PROCESSED_BOT_IDS = set()
@@ -70,6 +70,7 @@ last_messages = {}
 media_toggle = {}
 user_cooldown = {}
 admin_pending_action = {}
+MASTER_BOT_ID = 0
 MASTER_BOT_USERNAME = ""
 COOLDOWN_SECONDS = 1
 
@@ -110,7 +111,6 @@ def load_db():
         PREMIUM_VIDEOS = data.get("premium_videos", [])
         USER_BOTS = data.get("user_bots", {})
         USER_STATES = data.get("user_states", {})
-        logger.info("Restored state: %d user bots loaded.", sum(len(v) for v in USER_BOTS.values()))
     except Exception as e:
         logger.debug("DB load skipped: %s", e)
 
@@ -168,6 +168,7 @@ def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) ->
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as http_err:
         err_body = http_err.read().decode("utf-8", errors="ignore")
+        logger.warning("TG HTTP %s on %s: %s", http_err.code, method, err_body)
         try:
             return json.loads(err_body)
         except Exception:
@@ -182,84 +183,100 @@ async def tg_async(token: str, method: str, payload: dict = None, timeout: int =
     return await asyncio.to_thread(tg_call, token, method, payload, timeout)
 
 
-async def fetch_managed_bot_token_smart(master_token: str, user_id: int, bot_id: int = 0) -> str:
-    """Checks Telegram API to retrieve an existing or newly created managed bot token for user_id."""
-    attempts = [{"user_id": user_id}]
+async def fetch_managed_bot_token_strict(master_token: str, user_id: int, bot_id: int = 0) -> tuple[str, dict]:
+    """
+    Fetches the managed bot token from Telegram API and strictly verifies via `getMe`
+    that the returned bot is NOT the Master Bot itself!
+    """
+    attempts = []
     if bot_id:
-        attempts.insert(0, {"user_id": user_id, "bot_id": bot_id})
-        attempts.insert(1, {"bot_id": bot_id})
+        attempts.append({"bot_id": bot_id})
+        attempts.append({"user_id": user_id, "bot_id": bot_id})
+    attempts.append({"user_id": user_id})
 
     for params in attempts:
         res = await tg_async(master_token, "getManagedBotToken", params)
+        logger.info("getManagedBotToken(%s) -> %s", params, res)
         if res.get("ok") and res.get("result"):
-            result = res["result"]
-            if isinstance(result, str):
-                return result
-            if isinstance(result, dict) and result.get("token"):
-                return result["token"]
-    return ""
+            raw_res = res["result"]
+            candidate_token = raw_res if isinstance(raw_res, str) else raw_res.get("token", "")
+            if candidate_token and candidate_token != master_token:
+                me = await tg_async(candidate_token, "getMe")
+                if me.get("ok") and me["result"]["id"] != MASTER_BOT_ID:
+                    return candidate_token, me["result"]
+    return "", {}
 
 
-async def ensure_user_existing_personal_bot(user_id: int, first_name: str = "Friend") -> dict | None:
+async def ensure_user_existing_personal_bot(user_id: int) -> dict | None:
     """
-    Checks if user ALREADY created a Personal Bot (either in memory or on Telegram servers).
-    If found, ensures its polling worker is running and returns the bot record so we NEVER ask to create again!
+    Checks if user already has a valid Personal Bot (strictly distinct from Master Bot).
+    If found, guarantees its polling worker is running live without restarting Master Bot.
     """
     uid_str = str(user_id)
     st = get_user_state(user_id)
 
-    # 1. Check in-memory / saved DB first
-    if USER_BOTS.get(uid_str):
-        latest_bot = USER_BOTS[uid_str][-1]
+    # Filter out any accidental Master Bot entry
+    valid_bots = [
+        b for b in USER_BOTS.get(uid_str, [])
+        if b.get("token") and b["token"] != BOT_CONFIG["master_token"]
+        and b.get("username", "").lower() != MASTER_BOT_USERNAME.lower()
+    ]
+    USER_BOTS[uid_str] = valid_bots
+
+    if valid_bots:
+        latest = valid_bots[-1]
         st["has_reward"] = True
-        st["active_personal_username"] = latest_bot["username"]
-        st["active_personal_token"] = latest_bot["token"]
-        if latest_bot["token"] not in RUNNING_TOKENS:
+        st["active_personal_username"] = latest["username"]
+        st["active_personal_token"] = latest["token"]
+        if latest["token"] not in RUNNING_TOKENS:
             asyncio.create_task(
                 bot_polling_worker(
-                    latest_bot["token"],
+                    latest["token"],
                     owner_id=user_id,
-                    bot_username=latest_bot["username"],
+                    bot_username=latest["username"],
                     is_personal=True,
-                    is_premium_bot=(latest_bot.get("mode") == "premium"),
+                    is_premium_bot=(latest.get("mode") == "premium"),
                     drop_old=False,
                 )
             )
-        return latest_bot
+        return latest
 
-    # 2. Query Telegram directly via getManagedBotToken(user_id) in case Render restarted!
-    existing_token = await fetch_managed_bot_token_smart(BOT_CONFIG["master_token"], user_id)
-    if existing_token:
-        me_res = await tg_async(existing_token, "getMe")
-        if me_res.get("ok"):
-            b_user = me_res["result"]["username"]
-            b_name = me_res["result"]["first_name"]
-            bot_rec = {"token": existing_token, "username": b_user, "name": b_name, "mode": "free"}
-            USER_BOTS.setdefault(uid_str, []).append(bot_rec)
-            st["has_reward"] = True
-            st["active_personal_username"] = b_user
-            st["active_personal_token"] = existing_token
-            save_db()
+    # Try recovering from Telegram API if Render restarted
+    saved_bot_id = st.get("active_personal_bot_id", 0)
+    token, bot_info = await fetch_managed_bot_token_strict(BOT_CONFIG["master_token"], user_id, saved_bot_id)
+    if token and bot_info:
+        b_user = bot_info["username"]
+        b_name = bot_info["first_name"]
+        b_id = bot_info["id"]
+        rec = {"bot_id": b_id, "token": token, "username": b_user, "name": b_name, "mode": "free"}
+        USER_BOTS[uid_str] = [rec]
+        st["has_reward"] = True
+        st["active_personal_bot_id"] = b_id
+        st["active_personal_username"] = b_user
+        st["active_personal_token"] = token
+        save_db()
 
-            asyncio.create_task(
-                bot_polling_worker(
-                    existing_token,
-                    owner_id=user_id,
-                    bot_username=b_user,
-                    is_personal=True,
-                    is_premium_bot=False,
-                    drop_old=False,
-                )
+        asyncio.create_task(
+            bot_polling_worker(
+                token,
+                owner_id=user_id,
+                bot_username=b_user,
+                is_personal=True,
+                is_premium_bot=False,
+                drop_old=False,
             )
-            logger.info("Recovered existing Managed Bot @%s for user %s via API!", b_user, user_id)
-            return bot_rec
+        )
+        return rec
 
+    # Clear stale state if no valid personal bot exists
+    st["has_reward"] = False
+    st["active_personal_username"] = ""
+    st["active_personal_token"] = ""
     return None
 
 
 async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str, is_premium: bool = False):
-    # First check if user ALREADY has a personal bot so CREATE_BOT_BLOCKED never happens!
-    existing = await ensure_user_existing_personal_bot(chat_id, user_first_name)
+    existing = await ensure_user_existing_personal_bot(chat_id)
     if existing:
         await send_master_reward_card(
             chat_id,
@@ -281,7 +298,7 @@ async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str
         "🤖 <b>Create Your Personal Bot & Unlock Rewards!</b>\n\n"
         f"👇 Tap <b>'{btn_label}'</b> below and press <b>Create</b> in the pop-up!\n"
         f"✨ Auto-generated Username: <code>@{suggested_username}</code>\n"
-        "<i>(One-time setup: After pressing Create, your personal bot activates forever!)</i>"
+        "<i>(Once created, your personal bot activates immediately without restarting!)</i>"
     )
 
     return await tg_async(
@@ -717,7 +734,7 @@ def build_master_post_creation_bottom_keyboard() -> dict:
 
 
 async def send_master_reward_card(chat_id: int, first_name: str, p_username: str, is_premium_mode: bool = False):
-    """Master Bot sends ONLY the Reward Message Card + [🔓 Unlock Access] [➕ Unlock More] bottom bar."""
+    """Master Bot sends ONLY the Reward Message Card pointing directly to the User's Personal Bot."""
     start_param = "premium_ready" if is_premium_mode else "unlocked"
     access_url = f"https://t.me/{p_username}?start={start_param}"
     add_group_url = f"https://t.me/{p_username}?startgroup=unlock"
@@ -727,7 +744,7 @@ async def send_master_reward_card(chat_id: int, first_name: str, p_username: str
         f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
         f"✅ Your Personal Bot: <b>@{p_username}</b>\n"
         f"🎁 <b>Reward Status:</b> Unlocked (<b>{vid_count} Videos</b> Ready)\n\n"
-        "👇 <b>Tap 'Join Unlock' or 'Unlock Access' to launch your personal bot, or tap 'Unlock More' to add it to groups:</b>"
+        "👇 <b>Tap 'Join Unlock' or 'Unlock Access' to open your personal bot & watch your rewards, or tap 'Unlock More' to add it to groups:</b>"
     )
 
     inline_kb = {
@@ -1122,13 +1139,18 @@ async def process_admin_message(token: str, msg: dict) -> bool:
     elif pending == "edit_channel":
         BOT_CONFIG["storage_channel_id"] = text_in
     elif pending == "add_pbot":
+        if text_in == BOT_CONFIG["master_token"]:
+            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "⚠️ That is the Master Bot token! Please enter a Personal Bot token.", "reply_markup": back_kb})
+            return True
         me_res = await tg_async(text_in, "getMe")
         if me_res.get("ok"):
             b_user = me_res["result"]["username"]
             b_name = me_res["result"]["first_name"]
-            USER_BOTS.setdefault(str(ADMIN_ID), []).append({"token": text_in, "username": b_user, "name": b_name, "mode": "free"})
+            b_id = me_res["result"]["id"]
+            USER_BOTS.setdefault(str(ADMIN_ID), []).append({"bot_id": b_id, "token": text_in, "username": b_user, "name": b_name, "mode": "free"})
             st = get_user_state(ADMIN_ID)
             st["has_reward"] = True
+            st["active_personal_bot_id"] = b_id
             st["active_personal_username"] = b_user
             st["active_personal_token"] = text_in
             save_db()
@@ -1266,42 +1288,46 @@ async def process_managed_bot_creation(update_obj: dict):
         return
 
     PROCESSED_BOT_IDS.add(new_bot_id)
-    logger.info("NEW MANAGED BOT DETECTED: @%s (ID: %s) for user %s", new_bot_username, new_bot_id, user_id)
+    logger.info("NEW MANAGED BOT CREATED: @%s (ID: %s) for user %s", new_bot_username, new_bot_id, user_id)
 
-    new_token = await fetch_managed_bot_token_smart(BOT_CONFIG["master_token"], user_id, new_bot_id)
+    new_token, verified_info = await fetch_managed_bot_token_strict(BOT_CONFIG["master_token"], user_id, new_bot_id)
     if not new_token:
-        logger.error("Failed to retrieve token for bot @%s (id=%s)", new_bot_username, new_bot_id)
+        logger.error("Failed to fetch valid Personal Bot token for @%s (id=%s)", new_bot_username, new_bot_id)
         return
 
+    actual_username = verified_info.get("username") or new_bot_username
     st = get_user_state(user_id)
     is_premium_creation = st["pending_premium_bot"]
     mode = "premium" if is_premium_creation else "free"
 
-    USER_BOTS.setdefault(str(user_id), []).append(
+    USER_BOTS[str(user_id)] = [
         {
+            "bot_id": new_bot_id,
             "token": new_token,
-            "username": new_bot_username,
+            "username": actual_username,
             "name": new_bot_name,
             "mode": mode,
         }
-    )
+    ]
     st["has_reward"] = True
-    st["active_personal_username"] = new_bot_username
+    st["active_personal_bot_id"] = new_bot_id
+    st["active_personal_username"] = actual_username
     st["active_personal_token"] = new_token
     save_db()
 
+    # Immediately spawn the user's Personal Bot polling loop WITHOUT restarting Master Bot!
     asyncio.create_task(
         bot_polling_worker(
             new_token,
             owner_id=user_id,
-            bot_username=new_bot_username,
+            bot_username=actual_username,
             is_personal=True,
             is_premium_bot=is_premium_creation,
             drop_old=False,
         )
     )
 
-    await send_master_reward_card(user_id, first_name, new_bot_username, is_premium_mode=is_premium_creation)
+    await send_master_reward_card(user_id, first_name, actual_username, is_premium_mode=is_premium_creation)
 
 
 # =========================================================
@@ -1328,11 +1354,12 @@ async def bot_polling_worker(
     bot_id = me_res["result"]["id"]
     bot_username = me_res["result"]["username"]
     if not is_personal:
-        global MASTER_BOT_USERNAME
+        global MASTER_BOT_ID, MASTER_BOT_USERNAME
+        MASTER_BOT_ID = bot_id
         MASTER_BOT_USERNAME = bot_username
 
     await tg_async(token, "deleteWebhook", {"drop_pending_updates": drop_old})
-    logger.info("LIVE POLLING STARTED -> @%s (Personal=%s)", bot_username, is_personal)
+    logger.info("LIVE POLLING ACTIVE -> @%s (ID=%s, Personal=%s)", bot_username, bot_id, is_personal)
 
     offset = 0
     while True:
@@ -1460,13 +1487,13 @@ async def bot_polling_worker(
 
                 # Handle Bottom Bar Buttons in Master Bot Private Chat: [🔓 Unlock Access] & [➕ Unlock More]
                 if not is_personal and is_private and text_in in ("🔓 Unlock Access", "➕ Unlock More"):
-                    existing = await ensure_user_existing_personal_bot(uid, first_name)
+                    existing = await ensure_user_existing_personal_bot(uid)
                     if existing:
                         p_user = existing["username"]
                         if text_in == "🔓 Unlock Access":
                             url = f"https://t.me/{p_user}?start=unlocked"
                             btn_txt = f"🚀 Open @{p_user} & Watch Rewards"
-                            desc = f"👇 Tap below to launch your personal bot <b>@{p_user}</b>:"
+                            desc = f"👇 Tap below to open your personal bot <b>@{p_user}</b>:"
                         else:
                             url = f"https://t.me/{p_user}?startgroup=unlock"
                             btn_txt = f"➕ Add @{p_user} to Group"
@@ -1513,10 +1540,8 @@ async def bot_polling_worker(
                         continue
 
                     # MASTER BOT PRIVATE START:
-                    # Check if user ALREADY has a personal bot (via memory or Telegram API).
-                    # If yes -> ALWAYS show ONLY Reward Card & NEVER prompt Create Bot again!
                     if not is_personal and is_private:
-                        existing = await ensure_user_existing_personal_bot(uid, first_name)
+                        existing = await ensure_user_existing_personal_bot(uid)
                         if existing:
                             st = get_user_state(uid)
                             await send_master_reward_card(
@@ -1532,7 +1557,7 @@ async def bot_polling_worker(
                             await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
                         continue
 
-                    # PERSONAL BOT START: Reply with Main Media + Unlocked Reward Card & Videos
+                    # PERSONAL BOT PRIVATE START:
                     if is_personal and is_private:
                         await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=True)
                         st = get_user_state(uid)
@@ -1580,7 +1605,7 @@ async def bot_polling_worker(
 
                 # In Master Bot private chat, if user already has a personal bot, show ONLY Reward Card
                 if not is_personal and is_private:
-                    existing = await ensure_user_existing_personal_bot(uid, first_name)
+                    existing = await ensure_user_existing_personal_bot(uid)
                     if existing:
                         st = get_user_state(uid)
                         await send_master_reward_card(
@@ -1591,7 +1616,7 @@ async def bot_polling_worker(
                         )
                         continue
 
-                # Default: Reply with Main Media + Buttons
+                # Default: Reply with Main Media + Buttons (works for both Master Bot & Personal Bot)
                 await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=is_personal)
 
         except Exception as loop_err:
@@ -1607,16 +1632,17 @@ async def async_main():
 
     for uid_str, bots in USER_BOTS.items():
         for b in bots:
-            asyncio.create_task(
-                bot_polling_worker(
-                    b["token"],
-                    owner_id=int(uid_str),
-                    bot_username=b["username"],
-                    is_personal=True,
-                    is_premium_bot=(b.get("mode") == "premium"),
-                    drop_old=False,
+            if b.get("token") and b["token"] != BOT_CONFIG["master_token"]:
+                asyncio.create_task(
+                    bot_polling_worker(
+                        b["token"],
+                        owner_id=int(uid_str),
+                        bot_username=b["username"],
+                        is_personal=True,
+                        is_premium_bot=(b.get("mode") == "premium"),
+                        drop_old=False,
+                    )
                 )
-            )
 
     await bot_polling_worker(BOT_CONFIG["master_token"], owner_id=ADMIN_ID, is_personal=False, drop_old=True)
 
@@ -1624,6 +1650,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==================================================")
-    print("RAW MULTI-BOT ENGINE + AUTO-RECOVERY STARTED")
+    print("RAW MULTI-BOT ENGINE + STRICT PERSONAL BOT ROUTING")
     print("==================================================")
     asyncio.run(async_main())
