@@ -202,10 +202,6 @@ def load_db():
 
 
 async def sync_state_to_storage_channel():
-    """
-    Saves & pins the full JSON backup (User Bots + Owner IDs + Subscriptions + Rewards + Media)
-    inside the Private Storage Channel so restarts/updates never lose user plans or bots.
-    """
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -264,7 +260,6 @@ async def sync_state_to_storage_channel():
 
 
 async def restore_state_from_storage_channel():
-    """Automatically restores all Personal Bots, Owner States, Subscriptions & Videos on startup."""
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -298,7 +293,6 @@ async def restore_state_from_storage_channel():
 
 
 def find_owner_id_by_bot_token_or_id(token: str = "", bot_id: int = 0) -> int | None:
-    """Looks up the true owner_id of a Personal Bot from saved USER_BOTS / USER_STATES."""
     for uid_str, bots in USER_BOTS.items():
         for b in bots:
             if (token and b.get("token") == token) or (bot_id and b.get("bot_id") == bot_id):
@@ -1152,14 +1146,11 @@ def build_main_keyboard(
         btn2 = {"text": BOT_CONFIG["btn2_name"], "url": installer_url}
 
     if not is_private:
-        # In Groups -> opens Master Bot to create personal bot
         btn3 = {"text": BOT_CONFIG["btn3_name"], "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"}
     elif is_personal:
         if user_id == owner_id:
-            # Owner of this Personal Bot -> direct Add-to-Group URL
             btn3 = {"text": "➕ Unlock More", "url": f"https://t.me/{bot_username}?startgroup=unlock"}
         else:
-            # Any OTHER user starting this Personal Bot -> opens Master Bot to create THEIR OWN Personal Bot!
             btn3 = {"text": BOT_CONFIG["btn3_name"], "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"}
     else:
         btn3 = {"text": BOT_CONFIG["btn3_name"], "callback_data": "trigger_create_bot"}
@@ -1168,11 +1159,6 @@ def build_main_keyboard(
 
 
 def build_free_video_card_keyboard(user_id: int, bot_username: str) -> dict:
-    """
-    Attached to Free Reward Videos & Delivery Card:
-      - Row 1: [🌐 iOS WebApp] | [📲 Android App]
-      - Row 2: [➕ Unlock More] (Direct Add-to-Group URL) | [💎 Premium] (if enabled)
-    """
     installer_url = get_installer_url(user_id, bot_username)
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
 
@@ -1207,12 +1193,10 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
 
 
 def build_master_post_creation_bottom_keyboard() -> dict:
+    """Clean single-button bottom menu for Master Bot (no extra reply message needed)."""
     return {
         "keyboard": [
-            [
-                {"text": "🔓 Unlock Access"},
-                {"text": "➕ Unlock More"},
-            ]
+            [{"text": "🔓 Unlock Access"}]
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -1222,26 +1206,25 @@ def build_master_post_creation_bottom_keyboard() -> dict:
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict | None:
     """
     Persistent Bottom Reply Keyboard for the Personal Bot's Owner:
-    - Shows active subscribed Premium Channels (2 per row) + [💎 Premium]
-    (Note: '➕ Unlock More' is placed on inline buttons so clicking it opens Add-to-Group directly without any reply message!)
+    - Places all subscribed Premium Channels + [💎 Premium] side-by-side (2 buttons per row)!
+    Example: [💎 Local Premium] [💎 Premium]
     """
     active_subs = get_active_user_subscriptions(user_id)
-    rows = []
-    current_row = []
+    all_buttons = []
+
     for cid in active_subs:
         ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
-        current_row.append({"text": f"💎 {ch_name}"})
-        if len(current_row) == 2:
-            rows.append(current_row)
-            current_row = []
-    if current_row:
-        rows.append(current_row)
+        all_buttons.append({"text": f"💎 {ch_name}"})
 
     if BOT_CONFIG.get("premium_enabled", True):
-        rows.append([{"text": "💎 Premium"}])
+        all_buttons.append({"text": "💎 Premium"})
 
-    if not rows:
+    if not all_buttons:
         return None
+
+    rows = []
+    for i in range(0, len(all_buttons), 2):
+        rows.append(all_buttons[i:i + 2])
 
     return {
         "keyboard": rows,
@@ -1256,6 +1239,12 @@ async def send_master_reward_card(
     p_username: str,
     user_msg_id_to_delete: int = 0,
 ):
+    """
+    Displays ONLY ONE clean 'Successfully Unlocked Rewards' card in Master Bot chat
+    (no '👇 Use menu below for quick access:' extra message), with inline buttons:
+      - [🔓 Join Unlock]
+      - [🔓 Unlock Access] | [➕ Unlock More] (direct add-to-group URL)
+    """
     await clear_previous_private_msgs(
         BOT_CONFIG["master_token"],
         MASTER_BOT_ID,
@@ -1297,19 +1286,6 @@ async def send_master_reward_card(
     )
     if r1.get("ok"):
         await track_private_msg(MASTER_BOT_ID, chat_id, r1["result"]["message_id"])
-
-    r2 = await tg_async(
-        BOT_CONFIG["master_token"],
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": "👇 <b>Use menu below for quick access:</b>",
-            "parse_mode": "HTML",
-            "reply_markup": build_master_post_creation_bottom_keyboard(),
-        },
-    )
-    if r2.get("ok"):
-        await track_private_msg(MASTER_BOT_ID, chat_id, r2["result"]["message_id"])
 
 
 # =========================================================
@@ -1644,7 +1620,6 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
     video_kb = build_free_video_card_keyboard(user_id, bot_username)
     sent_count = 0
 
-    # Strictly send at most len(pool) unique items so a single video is never duplicated
     unique_to_send = min(quota, len(pool))
     for _ in range(unique_to_send):
         vid_item = pool[state["free_idx"] % len(pool)]
@@ -1726,10 +1701,6 @@ async def deliver_premium_channel_videos(
     channel_id: str,
     restart_from_zero: bool = False,
 ):
-    """
-    Delivers up to 20 unique items per batch WITHOUT repeating the same video!
-    If a Premium Channel has only 1 video, it sends ONLY that 1 video once.
-    """
     active_subs = get_active_user_subscriptions(user_id)
     if channel_id not in active_subs:
         await send_premium_channel_store(personal_token, 0, user_id)
@@ -2523,7 +2494,6 @@ async def process_admin_message(token: str, msg: dict) -> bool:
     elif pending == "edit_channel":
         BOT_CONFIG["storage_channel_id"] = text_in
     elif pending == "add_pbot":
-        # Supports "OwnerUserID | BotToken" OR "BotToken" (auto-matches existing owner from backup!)
         if "|" in text_in:
             owner_part, p_tok = [x.strip() for x in text_in.split("|", 1)]
             target_owner_id = int(owner_part) if owner_part.isdigit() else ADMIN_ID
@@ -2858,7 +2828,6 @@ async def bot_polling_worker(
                         await handle_admin_payment_decision(token, c_chat_id, c_msg_id, cb_id, cb_data)
                         continue
 
-                    # Strict Owner Check for Personal Bot private callbacks
                     if is_personal and uid != owner_id:
                         await tg_async(
                             token,
@@ -3001,7 +2970,6 @@ async def bot_polling_worker(
                 text_in = (msg.get("text") or "").strip()
 
                 # OTHER USERS STARTING/MESSAGING SOMEONE'S PERSONAL BOT IN PRIVATE:
-                # Replies with Main Media + Buttons where 'Share & Unlock' opens Master Bot to create THEIR OWN Personal Bot!
                 if is_personal and is_private and uid != owner_id:
                     await send_main_media_reply(
                         token,
@@ -3037,32 +3005,16 @@ async def bot_polling_worker(
                             await deliver_premium_channel_videos(token, uid, bot_username, matched_cid, restart_from_zero=False)
                             continue
 
-                # Handle Bottom Bar Buttons in Master Bot Private Chat: [🔓 Unlock Access] & [➕ Unlock More]
+                # Handle Bottom Bar Button in Master Bot Private Chat: [🔓 Unlock Access]
                 if not is_personal and is_private and text_in in ("🔓 Unlock Access", "➕ Unlock More"):
                     existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                     if existing:
-                        p_user = existing["username"]
-                        if text_in == "🔓 Unlock Access":
-                            await send_master_reward_card(
-                                chat_id,
-                                first_name,
-                                p_user,
-                                user_msg_id_to_delete=msg_id,
-                            )
-                        else:
-                            await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
-                            url = f"https://t.me/{p_user}?startgroup=unlock"
-                            r_more = await tg_async(
-                                token,
-                                "sendMessage",
-                                {
-                                    "chat_id": chat_id,
-                                    "text": "➕",
-                                    "reply_markup": {"inline_keyboard": [[{"text": f"➕ Add @{p_user} to Group", "url": url}]]},
-                                },
-                            )
-                            if r_more.get("ok"):
-                                await track_private_msg(bot_id, chat_id, r_more["result"]["message_id"])
+                        await send_master_reward_card(
+                            chat_id,
+                            first_name,
+                            existing["username"],
+                            user_msg_id_to_delete=msg_id,
+                        )
                     continue
 
                 # Handle /start commands
@@ -3202,6 +3154,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + NON-REPEATING VIP CONTENT ENGINE STARTED")
+    print("RAW MULTI-BOT + SIDE-BY-SIDE VIP MENU ENGINE STARTED")
     print("==========================================================")
     asyncio.run(async_main())
