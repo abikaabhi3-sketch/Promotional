@@ -170,9 +170,11 @@ def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) ->
     except urllib.error.HTTPError as http_err:
         err_body = http_err.read().decode("utf-8", errors="ignore")
         try:
-            return json.loads(err_body)
+            parsed = json.loads(err_body)
+            parsed["http_status"] = http_err.code
+            return parsed
         except Exception:
-            return {"ok": False, "description": err_body}
+            return {"ok": False, "error_code": http_err.code, "description": err_body}
     except Exception as err:
         if "timed out" not in str(err).lower():
             logger.debug("TG API %s error: %s", method, err)
@@ -183,16 +185,75 @@ async def tg_async(token: str, method: str, payload: dict = None, timeout: int =
     return await asyncio.to_thread(tg_call, token, method, payload, timeout)
 
 
+def is_token_revoked_or_deleted(api_res: dict) -> bool:
+    """Returns True if Telegram reports the bot was deleted or token was revoked."""
+    if api_res.get("ok"):
+        return False
+    code = api_res.get("error_code") or api_res.get("http_status")
+    desc = (api_res.get("description") or "").lower()
+    if code in (401, 404):
+        return True
+    if any(k in desc for k in ("unauthorized", "not found", "bot was blocked", "token")):
+        if "unauthorized" in desc or "not found" in desc:
+            return True
+    return False
+
+
+async def handle_personal_bot_deleted(owner_id: int, deleted_token: str, deleted_username: str = "", notify_user: bool = True):
+    """
+    Real-time handler triggered the instant a user deletes their Personal Bot:
+    1. Removes the deleted bot from USER_BOTS (auto-removes from Admin Panel list).
+    2. Locks user's reward state immediately.
+    3. Sends a lock notification + 'Create Personal Bot & Unlock' prompt in Master Bot DM.
+    """
+    uid_str = str(owner_id)
+    RUNNING_TOKENS.discard(deleted_token)
+
+    # Remove from USER_BOTS
+    if uid_str in USER_BOTS:
+        USER_BOTS[uid_str] = [b for b in USER_BOTS[uid_str] if b.get("token") != deleted_token]
+        if not USER_BOTS[uid_str]:
+            USER_BOTS.pop(uid_str, None)
+
+    # Lock rewards immediately
+    st = get_user_state(owner_id)
+    if st.get("active_personal_token") == deleted_token or not USER_BOTS.get(uid_str):
+        st["has_reward"] = False
+        st["free_unlocked"] = False
+        st["free_quota"] = 0
+        st["premium_unlocked"] = False
+        st["premium_quota"] = 0
+        st["pending_premium_bot"] = False
+        st["active_personal_bot_id"] = 0
+        st["active_personal_username"] = ""
+        st["active_personal_token"] = ""
+
+    save_db()
+    logger.info("REALTIME CLEANUP: Personal Bot @%s deleted by user %s -> Rewards LOCKED & removed from Admin list.", deleted_username, owner_id)
+
+    if notify_user and owner_id:
+        bot_label = f"<b>@{deleted_username}</b>" if deleted_username else "your Personal Bot"
+        await tg_async(
+            BOT_CONFIG["master_token"],
+            "sendMessage",
+            {
+                "chat_id": owner_id,
+                "text": (
+                    f"🔒 <b>Rewards Locked!</b>\n\n"
+                    f"⚠️ You deleted {bot_label}, so your unlocked rewards have been <b>automatically locked</b>.\n"
+                    "👇 <b>Create a new Personal Bot below to unlock your rewards again:</b>"
+                ),
+                "parse_mode": "HTML",
+            },
+        )
+        await send_managed_bot_prompt(BOT_CONFIG["master_token"], owner_id, "Friend", is_premium=False, skip_existing_check=True)
+
+
 async def fetch_managed_bot_token_by_bot_id(master_token: str, managed_bot_id: int) -> tuple[str, dict]:
-    """
-    Telegram Bot API 9.6 requires `user_id` = the newly created Managed Bot's ID (`managed_bot_id`).
-    """
     if not managed_bot_id:
         return "", {}
 
     res = await tg_async(master_token, "getManagedBotToken", {"user_id": int(managed_bot_id)})
-    logger.info("getManagedBotToken(bot_id=%s) -> ok=%s", managed_bot_id, res.get("ok"))
-
     if res.get("ok") and res.get("result"):
         raw_res = res["result"]
         candidate_token = raw_res if isinstance(raw_res, str) else raw_res.get("token", "")
@@ -203,7 +264,11 @@ async def fetch_managed_bot_token_by_bot_id(master_token: str, managed_bot_id: i
     return "", {}
 
 
-async def ensure_user_existing_personal_bot(user_id: int) -> dict | None:
+async def ensure_user_existing_personal_bot(user_id: int, notify_if_deleted: bool = True) -> dict | None:
+    """
+    Verifies live via Telegram API whether the user's Personal Bot still exists.
+    If deleted, triggers real-time lock & cleanup immediately!
+    """
     uid_str = str(user_id)
     st = get_user_state(user_id)
 
@@ -216,6 +281,17 @@ async def ensure_user_existing_personal_bot(user_id: int) -> dict | None:
 
     if valid_bots:
         latest = valid_bots[-1]
+        # Verify live with getMe that user hasn't deleted the bot
+        me_check = await tg_async(latest["token"], "getMe")
+        if is_token_revoked_or_deleted(me_check):
+            await handle_personal_bot_deleted(
+                user_id,
+                latest["token"],
+                latest.get("username", ""),
+                notify_user=notify_if_deleted,
+            )
+            return None
+
         st["has_reward"] = True
         st["active_personal_bot_id"] = latest.get("bot_id", 0)
         st["active_personal_username"] = latest["username"]
@@ -259,23 +335,34 @@ async def ensure_user_existing_personal_bot(user_id: int) -> dict | None:
                 )
             )
             return rec
+        else:
+            # Saved bot_id is no longer valid -> lock state
+            st["has_reward"] = False
+            st["active_personal_bot_id"] = 0
+            st["active_personal_username"] = ""
+            st["active_personal_token"] = ""
+            save_db()
 
-    st["has_reward"] = False
-    st["active_personal_username"] = ""
-    st["active_personal_token"] = ""
     return None
 
 
-async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str, is_premium: bool = False):
-    existing = await ensure_user_existing_personal_bot(chat_id)
-    if existing:
-        await send_master_reward_card(
-            chat_id,
-            user_first_name,
-            existing["username"],
-            is_premium_mode=is_premium,
-        )
-        return
+async def send_managed_bot_prompt(
+    token: str,
+    chat_id: int,
+    user_first_name: str,
+    is_premium: bool = False,
+    skip_existing_check: bool = False,
+):
+    if not skip_existing_check:
+        existing = await ensure_user_existing_personal_bot(chat_id, notify_if_deleted=False)
+        if existing:
+            await send_master_reward_card(
+                chat_id,
+                user_first_name,
+                existing["username"],
+                is_premium_mode=is_premium,
+            )
+            return
 
     display_name, suggested_username = generate_suggested_bot_identity(user_first_name, is_premium=is_premium)
     req_id = random.randint(100000, 999999999)
@@ -878,6 +965,33 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
 # =========================================================
 # ADMIN CONTROL PANEL (ONLY FOR USER ID: 8844973990)
 # =========================================================
+async def prune_deleted_user_bots():
+    """Verifies all stored Personal Bots in real-time and removes any deleted ones from Admin Panel."""
+    changed = False
+    for uid_str in list(USER_BOTS.keys()):
+        alive = []
+        for b in USER_BOTS[uid_str]:
+            me = await tg_async(b["token"], "getMe")
+            if is_token_revoked_or_deleted(me):
+                changed = True
+                RUNNING_TOKENS.discard(b["token"])
+                st = get_user_state(int(uid_str))
+                st["has_reward"] = False
+                st["free_unlocked"] = False
+                st["premium_unlocked"] = False
+                st["active_personal_bot_id"] = 0
+                st["active_personal_username"] = ""
+                st["active_personal_token"] = ""
+            else:
+                alive.append(b)
+        if alive:
+            USER_BOTS[uid_str] = alive
+        else:
+            USER_BOTS.pop(uid_str, None)
+    if changed:
+        save_db()
+
+
 def get_admin_panel():
     status_icon = "🟢 ON (Active)" if BOT_CONFIG["bot_active"] else "🔴 OFF (Paused)"
     toggle_label = "🔴 Turn Bot OFF" if BOT_CONFIG["bot_active"] else "🟢 Turn Bot ON"
@@ -950,13 +1064,15 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
 
     if action == "back":
         admin_pending_action.pop(ADMIN_ID, None)
+        await prune_deleted_user_bots()
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
         text, kb = get_admin_panel()
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML", "reply_markup": kb})
         return
 
     if action == "user_bots":
-        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Checking live bots..."})
+        await prune_deleted_user_bots()
         if not USER_BOTS or sum(len(v) for v in USER_BOTS.values()) == 0:
             await tg_async(
                 token,
@@ -964,14 +1080,14 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
                 {
                     "chat_id": chat_id,
                     "message_id": message_id,
-                    "text": "🤖 <b>Users Created Personal Bot List & Tokens</b>\n\n<i>No personal bots created yet.</i>",
+                    "text": "🤖 <b>Users Created Personal Bot List & Tokens</b>\n\n<i>No active personal bots right now.</i>",
                     "parse_mode": "HTML",
                     "reply_markup": back_kb,
                 },
             )
             return
 
-        lines = ["🤖 <b>USERS CREATED PERSONAL BOTS & TOKENS:</b>\n"]
+        lines = ["🤖 <b>ACTIVE USERS PERSONAL BOTS & TOKENS:</b>\n"]
         count = 0
         for uid, bots in USER_BOTS.items():
             for b in bots:
@@ -1039,6 +1155,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
     if text_in.startswith("/admin") and is_private:
         admin_pending_action.pop(ADMIN_ID, None)
+        await prune_deleted_user_bots()
         t, kb = get_admin_panel()
         await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
         return True
@@ -1146,7 +1263,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             save_db()
             asyncio.create_task(bot_polling_worker(text_in, ADMIN_ID, b_user, is_personal=True, drop_old=False))
         else:
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid Bot Token!", "reply_markup": back_kb})
+            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid or Deleted Bot Token!", "reply_markup": back_kb})
             return True
     elif pending == "edit_token":
         BOT_CONFIG["master_token"] = text_in
@@ -1280,7 +1397,6 @@ async def process_managed_bot_creation(update_obj: dict):
     PROCESSED_BOT_IDS.add(new_bot_id)
     logger.info("NEW MANAGED BOT CREATED: @%s (bot_id=%s) by user_id=%s", new_bot_username, new_bot_id, user_id)
 
-    # Pass `new_bot_id` (NOT human `user_id`) to getManagedBotToken!
     new_token, verified_info = await fetch_managed_bot_token_by_bot_id(BOT_CONFIG["master_token"], new_bot_id)
     if not new_token:
         logger.error("Failed to fetch token for @%s (bot_id=%s)", new_bot_username, new_bot_id)
@@ -1306,7 +1422,6 @@ async def process_managed_bot_creation(update_obj: dict):
     st["active_personal_token"] = new_token
     save_db()
 
-    # Spawn user's Personal Bot immediately in real-time without restarting Master Bot!
     asyncio.create_task(
         bot_polling_worker(
             new_token,
@@ -1337,6 +1452,12 @@ async def bot_polling_worker(
     RUNNING_TOKENS.add(token)
 
     me_res = await tg_async(token, "getMe")
+    if is_token_revoked_or_deleted(me_res):
+        if is_personal:
+            await handle_personal_bot_deleted(owner_id, token, bot_username, notify_user=True)
+        RUNNING_TOKENS.discard(token)
+        return
+
     if not me_res.get("ok"):
         logger.error("Invalid token for polling worker: %s", me_res)
         RUNNING_TOKENS.discard(token)
@@ -1365,7 +1486,13 @@ async def bot_polling_worker(
                 },
                 timeout=25,
             )
+
+            # REAL-TIME DELETION WATCHDOG: If user deleted their Personal Bot in @BotFather,
+            # Telegram immediately returns 401 Unauthorized -> Auto-Lock Rewards & Clean Admin Panel!
             if not updates_res.get("ok"):
+                if is_personal and is_token_revoked_or_deleted(updates_res):
+                    await handle_personal_bot_deleted(owner_id, token, bot_username, notify_user=True)
+                    break
                 await asyncio.sleep(2)
                 continue
 
@@ -1478,7 +1605,7 @@ async def bot_polling_worker(
 
                 # Handle Bottom Bar Buttons in Master Bot Private Chat: [🔓 Unlock Access] & [➕ Unlock More]
                 if not is_personal and is_private and text_in in ("🔓 Unlock Access", "➕ Unlock More"):
-                    existing = await ensure_user_existing_personal_bot(uid)
+                    existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                     if existing:
                         p_user = existing["username"]
                         if text_in == "🔓 Unlock Access":
@@ -1500,8 +1627,6 @@ async def bot_polling_worker(
                                 "reply_markup": {"inline_keyboard": [[{"text": btn_txt, "url": url}]]},
                             },
                         )
-                    else:
-                        await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
                     continue
 
                 # Handle /start commands
@@ -1532,7 +1657,7 @@ async def bot_polling_worker(
 
                     # MASTER BOT PRIVATE START:
                     if not is_personal and is_private:
-                        existing = await ensure_user_existing_personal_bot(uid)
+                        existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                         if existing:
                             st = get_user_state(uid)
                             await send_master_reward_card(
@@ -1545,7 +1670,7 @@ async def bot_polling_worker(
 
                         await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=False)
                         if arg == "unlock":
-                            await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
+                            await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False, skip_existing_check=True)
                         continue
 
                     # PERSONAL BOT PRIVATE START:
@@ -1596,7 +1721,7 @@ async def bot_polling_worker(
 
                 # In Master Bot private chat, if user already has a personal bot, show ONLY Reward Card
                 if not is_personal and is_private:
-                    existing = await ensure_user_existing_personal_bot(uid)
+                    existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                     if existing:
                         st = get_user_state(uid)
                         await send_master_reward_card(
@@ -1607,7 +1732,7 @@ async def bot_polling_worker(
                         )
                         continue
 
-                # Default: Reply with Main Media + Buttons (works for both Master Bot & Personal Bot)
+                # Default: Reply with Main Media + Buttons
                 await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=is_personal)
 
         except Exception as loop_err:
@@ -1621,7 +1746,7 @@ async def bot_polling_worker(
 async def async_main():
     load_db()
 
-    for uid_str, bots in USER_BOTS.items():
+    for uid_str, bots in list(USER_BOTS.items()):
         for b in bots:
             if b.get("token") and b["token"] != BOT_CONFIG["master_token"]:
                 asyncio.create_task(
@@ -1641,6 +1766,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==================================================")
-    print("RAW MULTI-BOT ENGINE + BOT_ID TOKEN FETCH STARTED")
+    print("RAW MULTI-BOT ENGINE + AUTO-RELOCK ON BOT DELETE")
     print("==================================================")
     asyncio.run(async_main())
