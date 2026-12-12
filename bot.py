@@ -16,12 +16,15 @@ MASTER_TOKEN = os.environ.get("BOT_TOKEN", "9139653672:AAE8LJZhzQ-G-LfD6BGe3HM9A
 ADMIN_ID = 8844973990
 RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 
-ALLOWED_UPDATES_LIST = [
+# Explicit allowed_updates including Bot API 9.6 "managed_bot"
+ALL_ALLOWED_UPDATES = [
     "message",
     "edited_message",
     "channel_post",
+    "edited_channel_post",
     "callback_query",
     "my_chat_member",
+    "chat_member",
     "managed_bot",
 ]
 
@@ -39,9 +42,9 @@ BOT_CONFIG = {
     ),
     "image_url": "https://i.ibb.co/j9p0TG0Z/IMG-20260616-200109-211.jpg",
     "video_url": "https://collectionstorage-collection-streamer.hf.space/153/video-2026-04-04_08-34-57.mp4?hash=bd3beb",
-    "btn1_name": "🍎 iOS WebApp",
+    "btn1_name": "🌐 iOS WebApp",
     "btn1_url": "https://manipurikhudolcom.blogspot.com",
-    "btn2_name": "🤖 Android App",
+    "btn2_name": "📲 Android App",
     "apk_url": "https://github.com/abikaabhi3-sketch/NingthibiLeikol.App/releases/download/V3.2/NingthibiLeikol.apk",
     "apk_file_id": None,
     "btn3_name": "🔓 Share & Unlock",
@@ -90,6 +93,7 @@ def cleanup_memory():
 def get_user_state(user_id: int) -> dict:
     if user_id not in USER_STATES:
         USER_STATES[user_id] = {
+            "has_reward": False,
             "free_unlocked": False,
             "free_quota": 0,
             "free_idx": 0,
@@ -110,12 +114,13 @@ def generate_suggested_bot_identity(first_name: str, is_premium: bool = False):
     rand_digits = random.randint(10000000, 99999999)
     tag = "vip" if is_premium else ""
     username = f"{clean_base}{tag}{rand_digits}bot"
-    display_name = f"{first_name or 'VIP'} {'Premium' if is_premium else 'Special'}"
+    safe_name = first_name if (first_name and first_name.strip() not in (".", "")) else "VIP"
+    display_name = f"{safe_name} {'Premium' if is_premium else 'Special'}"
     return display_name, username
 
 
 # =========================================================
-# DIRECT TELEGRAM BOT API ENGINE (SUPPORTS ALL API 9.6 FIELDS)
+# DIRECT TELEGRAM BOT API ENGINE
 # =========================================================
 def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) -> dict:
     url = f"https://api.telegram.org/bot{token}/{method}"
@@ -519,26 +524,13 @@ def run_web():
 
 
 # =========================================================
-# BUTTON & KEYBOARD BUILDERS
+# BUTTON, KEYBOARD & REWARD MESSAGE BUILDERS
 # =========================================================
 def get_installer_url(user_id: int = 0, bot_username: str = "") -> str:
     b_user = bot_username or MASTER_BOT_USERNAME
     if RENDER_APP_URL:
         return f"{RENDER_APP_URL}/install?uid={user_id}&bot={b_user}"
     return BOT_CONFIG["apk_url"]
-
-
-def get_user_latest_personal_bot(user_id: int):
-    bots = USER_BOTS.get(user_id, [])
-    if bots:
-        return bots[-1]
-    st = get_user_state(user_id)
-    if st.get("active_personal_username"):
-        return {
-            "username": st["active_personal_username"],
-            "token": st.get("active_personal_token", ""),
-        }
-    return None
 
 
 def build_main_keyboard(bot_username: str, is_private: bool = True, user_id: int = 0, is_personal: bool = False) -> dict:
@@ -551,35 +543,14 @@ def build_main_keyboard(bot_username: str, is_private: bool = True, user_id: int
         btn1 = {"text": BOT_CONFIG["btn1_name"], "url": BOT_CONFIG["btn1_url"]}
         btn2 = {"text": BOT_CONFIG["btn2_name"], "url": installer_url}
 
-    rows = [[btn1, btn2]]
-
     if not is_private:
-        # Group -> opens Master Bot private chat with ?start=unlock
-        rows.append([{"text": BOT_CONFIG["btn3_name"], "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"}])
+        btn3 = {"text": BOT_CONFIG["btn3_name"], "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"}
     elif is_personal:
-        # Inside Personal Bot -> Unlock Access (Channel) & Unlock More (Add to group)
-        rows.append(
-            [
-                {"text": "🔓 Unlock Access", "url": BOT_CONFIG["unlock_url"]},
-                {"text": "➕ Unlock More", "url": f"https://t.me/{bot_username}?startgroup=unlock"},
-            ]
-        )
+        btn3 = {"text": BOT_CONFIG["btn3_name"], "url": f"https://t.me/{bot_username}?startgroup=unlock"}
     else:
-        # Inside Master Bot Private Chat:
-        # If user ALREADY created a Personal Bot -> Show side-by-side [🔓 Unlock Access] [➕ Unlock More]
-        p_bot = get_user_latest_personal_bot(user_id)
-        if p_bot and p_bot.get("username"):
-            p_user = p_bot["username"]
-            rows.append(
-                [
-                    {"text": "🔓 Unlock Access", "url": f"https://t.me/{p_user}?start=unlocked"},
-                    {"text": "➕ Unlock More", "url": f"https://t.me/{p_user}?startgroup=unlock"},
-                ]
-            )
-        else:
-            rows.append([{"text": BOT_CONFIG["btn3_name"], "callback_data": "trigger_create_bot"}])
+        btn3 = {"text": BOT_CONFIG["btn3_name"], "callback_data": "trigger_create_bot"}
 
-    return {"inline_keyboard": rows}
+    return {"inline_keyboard": [[btn1, btn2], [btn3]]}
 
 
 def build_free_unlock_keyboard(user_id: int, bot_username: str, is_private: bool = True) -> dict:
@@ -610,6 +581,67 @@ def build_premium_unlock_keyboard(user_id: int, bot_username: str, is_private: b
             [dl_btn],
         ]
     }
+
+
+def build_master_post_creation_bottom_keyboard() -> dict:
+    """Side-by-side bottom row buttons: [🔓 Unlock Access] [➕ Unlock More]"""
+    return {
+        "keyboard": [
+            [
+                {"text": "🔓 Unlock Access"},
+                {"text": "➕ Unlock More"},
+            ]
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+async def send_master_reward_card(chat_id: int, first_name: str, p_username: str, is_premium_mode: bool = False):
+    """Master Bot displays ONLY the Reward Card with Join Unlock + Unlock Access + Unlock More."""
+    start_param = "premium_ready" if is_premium_mode else "unlocked"
+    access_url = f"https://t.me/{p_username}?start={start_param}"
+    add_group_url = f"https://t.me/{p_username}?startgroup=unlock"
+
+    text = (
+        f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
+        f"✅ Your Personal Bot: <b>@{p_username}</b> is active & ready!\n"
+        f"🎁 <b>Reward Status:</b> Unlocked ({BOT_CONFIG['premium_video_limit' if is_premium_mode else 'free_video_limit']} Videos Ready)\n\n"
+        "👇 <b>Tap 'Join Unlock' or 'Unlock Access' to open your personal bot & watch your rewards, or tap 'Unlock More' to add your bot to groups:</b>"
+    )
+
+    inline_kb = {
+        "inline_keyboard": [
+            [{"text": f"🚀 Join Unlock (@{p_username})", "url": access_url}],
+            [
+                {"text": "🔓 Unlock Access", "url": access_url},
+                {"text": "➕ Unlock More", "url": add_group_url},
+            ],
+        ]
+    }
+
+    await tg_async(
+        BOT_CONFIG["master_token"],
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": inline_kb,
+        },
+    )
+
+    # Also set the persistent bottom bar with [🔓 Unlock Access] [➕ Unlock More] side-by-side
+    await tg_async(
+        BOT_CONFIG["master_token"],
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": "👇 <b>Quick Reward Controls:</b>",
+            "parse_mode": "HTML",
+            "reply_markup": build_master_post_creation_bottom_keyboard(),
+        },
+    )
 
 
 # =========================================================
@@ -705,7 +737,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
             "chat_id": user_id,
             "text": (
                 f"✅ <b>Delivered {sent_count} {tier.title()} Videos!</b>\n"
-                "🔒 <i>Videos are now re-locked. Add your bot to another group to unlock the next batch!</i>"
+                "🔒 <i>Videos are now re-locked. Add your bot to another group to unlock more!</i>"
             ),
             "parse_mode": "HTML",
             "reply_markup": {
@@ -745,7 +777,7 @@ def get_admin_panel():
                 {"text": "📦 Edit APK / Upload", "callback_data": "adm:edit_apk"},
             ],
             [
-                {"text": "🔘 Edit Btn 1 (iOS)", "callback_data": "adm:edit_btn1"},
+                {"text": "🔘 Edit Btn 1 (iOS WebApp)", "callback_data": "adm:edit_btn1"},
                 {"text": "🔘 Edit Btn 2 (Android)", "callback_data": "adm:edit_btn2"},
             ],
             [
@@ -839,7 +871,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         "edit_video": f"🎥 <b>CURRENT VIDEO URL:</b>\n<code>{BOT_CONFIG['video_url']}</code>\n\n✍️ <b>Send new Video URL:</b>",
         "edit_apk": f"📦 <b>CURRENT APK URL:</b>\n<code>{BOT_CONFIG['apk_url']}</code>\n\n✍️ <b>Send new APK URL OR send/forward your .apk file directly:</b>",
         "edit_btn1": f"🔘 <b>CURRENT BUTTON 1:</b>\n<code>{BOT_CONFIG['btn1_name']} | {BOT_CONFIG['btn1_url']}</code>\n\n✍️ <b>Send new Name | URL:</b>",
-        "edit_btn2": f"🔘 <b>CURRENT BUTTON 2:</b>\n<code>{BOT_CONFIG['btn2_name']}</code>\n\n✍️ <b>Send new Android App Button Name:</b>",
+        "edit_btn2": f"🔘 <b>CURRENT BUTTON 2:</b>\n<code>{BOT_CONFIG['btn2_name']}</code>\n\n✍️ <b>Send new Button 2 Name:</b>",
         "edit_btn3": f"🔘 <b>CURRENT BUTTON 3:</b>\n<code>{BOT_CONFIG['btn3_name']} | {BOT_CONFIG['unlock_url']}</code>\n\n✍️ <b>Send new Name | URL:</b>",
         "edit_token": f"🔑 <b>CURRENT MASTER TOKEN:</b>\n<code>{BOT_CONFIG['master_token']}</code>\n\n✍️ <b>Send new Master Bot Token:</b>",
         "upload_free": f"🎬 <b>FREE REWARD VIDEOS POOL (Current: {len(FREE_VIDEOS)})</b>\n\n📤 <b>Send or forward videos now!</b> (Send <code>clear</code> to reset)",
@@ -970,9 +1002,6 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             b_user = me_res["result"]["username"]
             b_name = me_res["result"]["first_name"]
             USER_BOTS.setdefault(ADMIN_ID, []).append({"token": text_in, "username": b_user, "name": b_name, "mode": "free"})
-            st = get_user_state(ADMIN_ID)
-            st["active_personal_username"] = b_user
-            st["active_personal_token"] = text_in
             asyncio.create_task(bot_polling_worker(text_in, ADMIN_ID, b_user, is_personal=True))
         else:
             await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid Bot Token!", "reply_markup": back_kb})
@@ -1105,7 +1134,7 @@ async def process_managed_bot_creation(update_obj: dict):
         return
 
     PROCESSED_BOT_IDS.add(new_bot_id)
-    logger.info("NEW MANAGED BOT CREATED: @%s (ID: %s) by user %s", new_bot_username, new_bot_id, user_id)
+    logger.info("NEW MANAGED BOT DETECTED: @%s (ID: %s) for user %s", new_bot_username, new_bot_id, user_id)
 
     token_res = await tg_async(BOT_CONFIG["master_token"], "getManagedBotToken", {"user_id": user_id})
     new_token = token_res.get("result")
@@ -1125,14 +1154,11 @@ async def process_managed_bot_creation(update_obj: dict):
             "mode": mode,
         }
     )
+    st["has_reward"] = True
     st["active_personal_username"] = new_bot_username
     st["active_personal_token"] = new_token
-    if is_premium_creation:
-        st["premium_unlocked"] = True
-    else:
-        st["free_unlocked"] = True
 
-    # Start Personal Bot polling worker immediately
+    # Start Personal Bot polling loop immediately
     asyncio.create_task(
         bot_polling_worker(
             new_token,
@@ -1143,29 +1169,8 @@ async def process_managed_bot_creation(update_obj: dict):
         )
     )
 
-    start_param = "premium_ready" if is_premium_creation else "unlocked"
-    personal_bot_deep_link = f"https://t.me/{new_bot_username}?start={start_param}"
-
-    # 1. Send "Successfully Unlocked Rewards!" message with "Join Unlock" button
-    await tg_async(
-        BOT_CONFIG["master_token"],
-        "sendMessage",
-        {
-            "chat_id": user_id,
-            "text": (
-                f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
-                f"✅ Your Personal Bot <b>@{new_bot_username}</b> is active and ready!\n"
-                "👇 <b>Tap 'Join Unlock' below to open your personal bot and get your videos & rewards:</b>"
-            ),
-            "parse_mode": "HTML",
-            "reply_markup": {
-                "remove_keyboard": True,
-                "inline_keyboard": [
-                    [{"text": f"🚀 Join Unlock (@{new_bot_username})", "url": personal_bot_deep_link}]
-                ],
-            },
-        },
-    )
+    # Show ONLY the Reward Message Card + [🔓 Unlock Access] [➕ Unlock More] bottom bar in Master Bot
+    await send_master_reward_card(user_id, first_name, new_bot_username, is_premium_mode=is_premium_creation)
 
 
 # =========================================================
@@ -1194,12 +1199,7 @@ async def bot_polling_worker(
         global MASTER_BOT_USERNAME
         MASTER_BOT_USERNAME = bot_username
 
-    # Explicitly enable `managed_bot` in allowed_updates!
-    await tg_async(
-        token,
-        "deleteWebhook",
-        {"drop_pending_updates": True, "allowed_updates": ALLOWED_UPDATES_LIST},
-    )
+    await tg_async(token, "deleteWebhook", {"drop_pending_updates": True})
     logger.info("LIVE POLLING STARTED -> @%s (Personal=%s)", bot_username, is_personal)
 
     offset = 0
@@ -1211,7 +1211,7 @@ async def bot_polling_worker(
                 {
                     "offset": offset,
                     "timeout": 20,
-                    "allowed_updates": ALLOWED_UPDATES_LIST,
+                    "allowed_updates": ALL_ALLOWED_UPDATES,
                 },
                 timeout=25,
             )
@@ -1314,7 +1314,6 @@ async def bot_polling_worker(
                 if not msg:
                     continue
 
-                # Ignore standard join/leave service notices, except managed_bot_created
                 if any(k in msg for k in ("new_chat_members", "left_chat_member", "group_chat_created")):
                     continue
 
@@ -1328,6 +1327,34 @@ async def bot_polling_worker(
                 uid = sender.get("id", 0)
                 first_name = sender.get("first_name", "Friend")
                 text_in = (msg.get("text") or "").strip()
+
+                # Handle Bottom Bar Buttons in Master Bot Private Chat: [🔓 Unlock Access] & [➕ Unlock More]
+                if not is_personal and is_private and text_in in ("🔓 Unlock Access", "➕ Unlock More"):
+                    st = get_user_state(uid)
+                    p_user = st.get("active_personal_username")
+                    if p_user:
+                        if text_in == "🔓 Unlock Access":
+                            url = f"https://t.me/{p_user}?start=unlocked"
+                            btn_txt = f"🚀 Open @{p_user} & Watch Rewards"
+                            desc = f"👇 Tap below to launch your personal bot <b>@{p_user}</b>:"
+                        else:
+                            url = f"https://t.me/{p_user}?startgroup=unlock"
+                            btn_txt = f"➕ Add @{p_user} to Group"
+                            desc = f"👇 Tap below to add <b>@{p_user}</b> to any group & unlock more videos:"
+
+                        await tg_async(
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": chat_id,
+                                "text": desc,
+                                "parse_mode": "HTML",
+                                "reply_markup": {"inline_keyboard": [[{"text": btn_txt, "url": url}]]},
+                            },
+                        )
+                    else:
+                        await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
+                    continue
 
                 # Handle /start commands
                 if text_in.startswith("/start"):
@@ -1354,84 +1381,81 @@ async def bot_polling_worker(
                             BOT_CONFIG["apk_file_id"] = sent["result"]["document"]["file_id"]
                         continue
 
-                    # Send Main Media Reply first
-                    await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=is_personal)
-
-                    if is_private:
+                    # MASTER BOT PRIVATE START: If user already created Personal Bot / has reward, show ONLY Reward Card!
+                    if not is_personal and is_private:
                         st = get_user_state(uid)
-                        p_bot = get_user_latest_personal_bot(uid)
+                        if st.get("has_reward") and st.get("active_personal_username"):
+                            await send_master_reward_card(
+                                chat_id,
+                                first_name,
+                                st["active_personal_username"],
+                                is_premium_mode=st.get("premium_unlocked", False),
+                            )
+                            continue
 
-                        if not is_personal:
-                            if arg == "unlock" and not p_bot:
-                                await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
-                            elif p_bot and p_bot.get("username"):
-                                # User restarted Master Bot -> Show "My Rewards" card if they already unlocked!
-                                p_user = p_bot["username"]
-                                await tg_async(
-                                    token,
-                                    "sendMessage",
-                                    {
-                                        "chat_id": chat_id,
-                                        "text": (
-                                            f"🎁 <b>My Rewards Active — {first_name}!</b>\n\n"
-                                            f"🤖 Your Personal Bot: <b>@{p_user}</b>\n"
-                                            "👇 Tap <b>Unlock Access</b> to open your personal bot or <b>Unlock More</b> to add to another group:"
-                                        ),
-                                        "parse_mode": "HTML",
-                                        "reply_markup": {
-                                            "inline_keyboard": [
-                                                [
-                                                    {"text": "🔓 Unlock Access", "url": f"https://t.me/{p_user}?start=unlocked"},
-                                                    {"text": "➕ Unlock More", "url": f"https://t.me/{p_user}?startgroup=unlock"},
-                                                ]
-                                            ]
-                                        },
+                        await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=False)
+                        if arg == "unlock":
+                            await send_managed_bot_prompt(token, chat_id, first_name, is_premium=False)
+                        continue
+
+                    # PERSONAL BOT START: Reply with Main Media + Unlocked Reward Card & Videos
+                    if is_personal and is_private:
+                        await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=True)
+                        st = get_user_state(uid)
+
+                        if arg == "premium_ready" or is_premium_bot:
+                            add_grp_url = f"https://t.me/{bot_username}?startgroup=premium"
+                            await tg_async(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"💞 <b>Welcome to Your Premium Bot @{bot_username}!</b>\n\n"
+                                        f"👉 Tap below to add this bot to any group and unlock <b>{BOT_CONFIG['premium_video_limit']} VIP Premium Videos</b>!"
+                                    ),
+                                    "parse_mode": "HTML",
+                                    "reply_markup": {
+                                        "inline_keyboard": [
+                                            [{"text": "💞 Add Bot to Group & Unlock Premium", "url": add_grp_url}]
+                                        ]
                                     },
-                                )
+                                },
+                            )
                         else:
-                            # Inside Personal Bot Private Chat
-                            if arg == "premium_ready" or is_premium_bot:
-                                add_grp_url = f"https://t.me/{bot_username}?startgroup=premium"
-                                await tg_async(
-                                    token,
-                                    "sendMessage",
-                                    {
-                                        "chat_id": chat_id,
-                                        "text": (
-                                            f"💞 <b>Welcome to Your Premium Bot @{bot_username}!</b>\n\n"
-                                            f"👉 Tap below to add this bot to any group and unlock <b>{BOT_CONFIG['premium_video_limit']} VIP Premium Videos</b>!"
-                                        ),
-                                        "parse_mode": "HTML",
-                                        "reply_markup": {
-                                            "inline_keyboard": [
-                                                [{"text": "💞 Add Bot to Group & Unlock Premium", "url": add_grp_url}]
-                                            ]
-                                        },
-                                    },
-                                )
-                            else:
-                                # Auto-deliver Free Reward Videos & Unlock card when user starts Personal Bot!
-                                st["free_unlocked"] = True
-                                st["free_quota"] = BOT_CONFIG["free_video_limit"]
-                                kb = build_free_unlock_keyboard(uid, bot_username, True)
-                                await tg_async(
-                                    token,
-                                    "sendMessage",
-                                    {
-                                        "chat_id": chat_id,
-                                        "text": (
-                                            f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
-                                            f"✅ Your Personal Bot <b>@{bot_username}</b> is active!\n"
-                                            f"🎬 Sending <b>{BOT_CONFIG['free_video_limit']} Reward Videos</b> below..."
-                                        ),
-                                        "parse_mode": "HTML",
-                                        "reply_markup": kb,
-                                    },
-                                )
-                                await deliver_reward_videos(token, uid, bot_username, tier="free")
-                    continue
+                            st["free_unlocked"] = True
+                            st["free_quota"] = BOT_CONFIG["free_video_limit"]
+                            kb = build_free_unlock_keyboard(uid, bot_username, True)
+                            await tg_async(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"🎉 <b>Unlocked Successfully, {first_name}!</b>\n\n"
+                                        f"✅ Your Personal Bot <b>@{bot_username}</b> is active!\n"
+                                        f"🎬 Sending <b>{BOT_CONFIG['free_video_limit']} Reward Videos</b> below..."
+                                    ),
+                                    "parse_mode": "HTML",
+                                    "reply_markup": kb,
+                                },
+                            )
+                            await deliver_reward_videos(token, uid, bot_username, tier="free")
+                        continue
 
-                # Reply to all other messages
+                # In Master Bot private chat, if user already has reward, always show Reward Card
+                if not is_personal and is_private:
+                    st = get_user_state(uid)
+                    if st.get("has_reward") and st.get("active_personal_username"):
+                        await send_master_reward_card(
+                            chat_id,
+                            first_name,
+                            st["active_personal_username"],
+                            is_premium_mode=st.get("premium_unlocked", False),
+                        )
+                        continue
+
+                # Default: Reply with Main Media + Buttons
                 await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=is_personal)
 
         except Exception as loop_err:
