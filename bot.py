@@ -35,6 +35,7 @@ ALL_ALLOWED_UPDATES = [
 BOT_CONFIG = {
     "master_token": MASTER_TOKEN,
     "bot_active": True,
+    "premium_enabled": True,  # Admin toggle: True = show Premium button, False = hide Premium button
     "storage_channel_id": "-1006008169219",
     "caption_text": (
         "Hello {mention} 👋\n\n"
@@ -58,8 +59,9 @@ BOT_CONFIG = {
 }
 
 # =========================================================
-# PREMIUM CHANNELS CATALOG (EDITABLE LIVE VIA /admin)
+# PREMIUM CHANNELS CATALOG (VIDEOS + WRITTEN STORY SCRIPTS)
 # =========================================================
+# Content item format: {"type": "video"|"story", "file_id": str, "text": str, "caption": str, "bot_file_ids": {}}
 PREMIUM_CHANNELS = {
     "local_premium": {
         "name": "Local Premium",
@@ -85,7 +87,7 @@ PREMIUM_CHANNELS = {
     },
     "stories_book": {
         "name": "Stories Book",
-        "desc": "Full Series & Audio-Visual Story Episodes",
+        "desc": "Written Stories & Visual Story Episodes",
         "plans": [
             {"label": "1 Month", "days": 30, "price": "₹149"},
             {"label": "3 Months", "days": 90, "price": "₹399"},
@@ -105,7 +107,7 @@ FREE_VIDEOS = []
 USER_BOTS = {}            # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str}]}
 USER_STATES = {}          # {str(owner_user_id): {...}}
 USER_SUBSCRIPTIONS = {}   # {str(user_id): {channel_id: {"expires_at": float, "plan_label": str, "idx": int}}}
-USER_PAYMENT_FLOW = {}    # {str(user_id): {"channel_id": str, "plan_idx": int, "awaiting_proof": bool, "bot_token": str, "qr_msg_id": int}}
+USER_PAYMENT_FLOW = {}    # {str(user_id): {...}}
 PENDING_PAYMENTS = {}     # {pay_id: {...}}
 ACTIVE_PREMIUM_MSGS = {}  # {str(user_id): [{"bot_token": str, "chat_id": int, "message_id": int}]}
 
@@ -131,15 +133,24 @@ logger = logging.getLogger("MultiBotEngine")
 
 
 def build_serialized_state() -> dict:
-    # Strip per-bot file_id caches from cloud snapshot to keep JSON compact
     clean_free = [{"file_id": v["file_id"], "caption": v.get("caption", "")} for v in FREE_VIDEOS]
     clean_prem = {}
     for cid, ch in PREMIUM_CHANNELS.items():
+        clean_items = []
+        for item in ch.get("videos", []):
+            clean_items.append(
+                {
+                    "type": item.get("type", "video"),
+                    "file_id": item.get("file_id", ""),
+                    "text": item.get("text", ""),
+                    "caption": item.get("caption", ""),
+                }
+            )
         clean_prem[cid] = {
             "name": ch["name"],
             "desc": ch.get("desc", ""),
             "plans": ch.get("plans", []),
-            "videos": [{"file_id": v["file_id"], "caption": v.get("caption", "")} for v in ch.get("videos", [])],
+            "videos": clean_items,
         }
     return {
         "config": {k: v for k, v in BOT_CONFIG.items() if k != "master_token"},
@@ -196,10 +207,6 @@ def load_db():
 
 
 async def sync_state_to_storage_channel():
-    """
-    Saves & pins a JSON snapshot inside the Private Storage Channel so Render restarts/redeploys
-    automatically restore all Personal Bots, Channels, Plans, and Uploaded Videos with zero manual re-add!
-    """
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -209,7 +216,6 @@ async def sync_state_to_storage_channel():
         snapshot = json.dumps(build_serialized_state(), separators=(",", ":"))
         text_payload = f"#MASTER_CLOUD_STATE\n<code>{snapshot}</code>"
         if len(text_payload) > 4000:
-            # Trim older video captions if snapshot approaches 4096 char limit
             compact = build_serialized_state()
             for v in compact["free_videos"]:
                 v["caption"] = ""
@@ -258,7 +264,6 @@ async def sync_state_to_storage_channel():
 
 
 async def restore_state_from_storage_channel():
-    """Reads the pinned #MASTER_CLOUD_STATE message from Storage Channel on startup/restart."""
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -282,7 +287,7 @@ async def restore_state_from_storage_channel():
                 apply_loaded_state(parsed)
                 save_db(sync_cloud=False)
                 logger.info(
-                    "CLOUD RESTORE SUCCESS: %d user bots, %d free videos, %d premium channels restored automatically!",
+                    "CLOUD RESTORE SUCCESS: %d user bots, %d free videos, %d premium channels restored!",
                     sum(len(v) for v in USER_BOTS.values()),
                     len(FREE_VIDEOS),
                     len(PREMIUM_CHANNELS),
@@ -314,6 +319,8 @@ def get_user_state(user_id: int) -> dict:
 
 
 def get_active_user_subscriptions(user_id: int) -> dict:
+    if not BOT_CONFIG.get("premium_enabled", True):
+        return {}
     uid_str = str(user_id)
     subs = USER_SUBSCRIPTIONS.get(uid_str, {})
     now = time.time()
@@ -484,6 +491,26 @@ def is_token_revoked_or_deleted(api_res: dict) -> bool:
     code = api_res.get("error_code") or api_res.get("http_status")
     desc = (api_res.get("description") or "").lower()
     return code in (401, 404) or "unauthorized" in desc or "not found" in desc
+
+
+async def archive_media_to_storage_channel(msg_chat_id: int, msg_id: int, tag_label: str):
+    """Forwards/copies uploaded videos or story scripts into the Private Storage Channel so Admin sees everything stored there."""
+    ch_id = BOT_CONFIG.get("storage_channel_id")
+    if not ch_id:
+        return
+    try:
+        await tg_async(
+            BOT_CONFIG["master_token"],
+            "copyMessage",
+            {
+                "chat_id": int(ch_id),
+                "from_chat_id": msg_chat_id,
+                "message_id": msg_id,
+                "disable_notification": True,
+            },
+        )
+    except Exception as e:
+        logger.debug("Archive to storage channel failed (%s): %s", tag_label, e)
 
 
 # =========================================================
@@ -686,7 +713,6 @@ async def ensure_user_existing_personal_bot(user_id: int, notify_if_deleted: boo
 
 
 async def subscription_expiry_watchdog():
-    """Auto-locks expired subscriptions & deletes all previously delivered premium videos."""
     while True:
         try:
             now = time.time()
@@ -702,9 +728,12 @@ async def subscription_expiry_watchdog():
 
                         st = get_user_state(int(uid_str))
                         p_token = st.get("active_personal_token") or BOT_CONFIG["master_token"]
-                        p_user = st.get("active_personal_username") or MASTER_BOT_USERNAME
-                        await update_personal_bot_bottom_menu(p_token, int(uid_str), p_user)
 
+                        kb = (
+                            {"inline_keyboard": [[{"text": "💎 Premium", "callback_data": "open_premium_store"}]]}
+                            if BOT_CONFIG.get("premium_enabled", True)
+                            else {"inline_keyboard": []}
+                        )
                         await tg_async(
                             p_token,
                             "sendMessage",
@@ -712,15 +741,10 @@ async def subscription_expiry_watchdog():
                                 "chat_id": int(uid_str),
                                 "text": (
                                     f"⏳ <b>Subscription Expired!</b>\n\n"
-                                    f"🔒 Your <b>{ch_name}</b> plan has ended, so premium videos have been locked & cleared.\n"
-                                    "👇 <b>Tap below to renew or unlock again:</b>"
+                                    f"🔒 Your <b>{ch_name}</b> plan has ended, so premium content has been locked & cleared."
                                 ),
                                 "parse_mode": "HTML",
-                                "reply_markup": {
-                                    "inline_keyboard": [
-                                        [{"text": "💎 Premium", "callback_data": "open_premium_store"}]
-                                    ]
-                                },
+                                "reply_markup": kb,
                             },
                         )
                 if not subs:
@@ -1148,35 +1172,37 @@ def build_main_keyboard(bot_username: str, is_private: bool = True, user_id: int
 
 def build_free_video_card_keyboard(user_id: int, bot_username: str) -> dict:
     """
-    Attached to Free Reward Videos & Delivery Card:
-      - Row 1: [🌐 iOS WebApp] | [📲 Android App]
-      - Row 2: [➕ Unlock More] | [💎 Premium] (side-by-side)
+    Respects Admin's `premium_enabled` toggle:
+    - If Enabled: Row 2 has [➕ Unlock More] | [💎 Premium]
+    - If Disabled: Row 2 has [➕ Unlock More] only
     """
     installer_url = get_installer_url(user_id, bot_username)
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
+    row2 = [{"text": "➕ Unlock More", "url": add_group_url}]
+    if BOT_CONFIG.get("premium_enabled", True):
+        row2.append({"text": "💎 Premium", "callback_data": "open_premium_store"})
+
     return {
         "inline_keyboard": [
             [
                 {"text": "🌐 iOS WebApp", "web_app": {"url": "https://manipurikhudolcom.blogspot.com"}},
                 {"text": "📲 Android App", "web_app": {"url": installer_url}},
             ],
-            [
-                {"text": "➕ Unlock More", "url": add_group_url},
-                {"text": "💎 Premium", "callback_data": "open_premium_store"},
-            ],
+            row2,
         ]
     }
 
 
 def build_premium_video_keyboard(channel_id: str, bot_username: str) -> dict:
     share_url = f"https://t.me/{bot_username}?startgroup=unlock"
+    row2 = [{"text": "🔓 Share & Unlock", "url": share_url}]
+    if BOT_CONFIG.get("premium_enabled", True):
+        row2.insert(0, {"text": "🛒 Buy Premium", "callback_data": "open_premium_store"})
+
     return {
         "inline_keyboard": [
             [{"text": "⏭ Next Video", "callback_data": f"prem_next:{channel_id}"}],
-            [
-                {"text": "🛒 Buy Premium", "callback_data": "open_premium_store"},
-                {"text": "🔓 Share & Unlock", "url": share_url},
-            ],
+            row2,
         ]
     }
 
@@ -1196,42 +1222,31 @@ def build_master_post_creation_bottom_keyboard() -> dict:
 
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
     """
-    Bottom reply keyboard for Personal Bot:
-    - Shows active subscribed Premium Channels (2 per row) if user has any
-    - Includes [➕ Unlock More] and [💎 Premium]
+    Persistent bottom reply keyboard for the Personal Bot's true owner:
+    - Shows active subscribed Premium Channels (2 per row) if Premium is enabled
+    - Shows [➕ Unlock More] and [💎 Premium] (if enabled)
     """
-    active_subs = get_active_user_subscriptions(user_id)
     rows = []
-    current_row = []
-    for cid in active_subs:
-        ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
-        current_row.append({"text": f"💎 {ch_name}"})
-        if len(current_row) == 2:
+    if BOT_CONFIG.get("premium_enabled", True):
+        active_subs = get_active_user_subscriptions(user_id)
+        current_row = []
+        for cid in active_subs:
+            ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
+            current_row.append({"text": f"💎 {ch_name}"})
+            if len(current_row) == 2:
+                rows.append(current_row)
+                current_row = []
+        if current_row:
             rows.append(current_row)
-            current_row = []
-    if current_row:
-        rows.append(current_row)
+        rows.append([{"text": "➕ Unlock More"}, {"text": "💎 Premium"}])
+    else:
+        rows.append([{"text": "➕ Unlock More"}])
 
-    rows.append([{"text": "➕ Unlock More"}, {"text": "💎 Premium"}])
     return {
         "keyboard": rows,
         "resize_keyboard": True,
         "is_persistent": True,
     }
-
-
-async def set_personal_bot_bottom_keyboard_silently(token: str, user_id: int):
-    r = await tg_async(
-        token,
-        "sendMessage",
-        {
-            "chat_id": user_id,
-            "text": "⚡",
-            "reply_markup": build_personal_bot_bottom_keyboard(user_id),
-        },
-    )
-    if r.get("ok"):
-        await tg_async(token, "deleteMessage", {"chat_id": user_id, "message_id": r["result"]["message_id"]})
 
 
 async def send_master_reward_card(
@@ -1269,6 +1284,7 @@ async def send_master_reward_card(
         ]
     }
 
+    # Send the Reward Card cleanly and track its ID
     r1 = await tg_async(
         BOT_CONFIG["master_token"],
         "sendMessage",
@@ -1282,30 +1298,33 @@ async def send_master_reward_card(
     if r1.get("ok"):
         await track_private_msg(MASTER_BOT_ID, chat_id, r1["result"]["message_id"])
 
+    # Attach persistent bottom keyboard [🔓 Unlock Access] [➕ Unlock More] WITHOUT deleting it so it stays visible!
     r2 = await tg_async(
         BOT_CONFIG["master_token"],
         "sendMessage",
         {
             "chat_id": chat_id,
-            "text": "⚡",
+            "text": "👇 <b>Reward Menu Active:</b>",
+            "parse_mode": "HTML",
             "reply_markup": build_master_post_creation_bottom_keyboard(),
         },
     )
     if r2.get("ok"):
-        await tg_async(
-            BOT_CONFIG["master_token"],
-            "deleteMessage",
-            {"chat_id": chat_id, "message_id": r2["result"]["message_id"]},
-        )
+        await track_private_msg(MASTER_BOT_ID, chat_id, r2["result"]["message_id"])
 
 
 # =========================================================
 # PREMIUM STORE, PLANS, 5-MIN AUTO-DELETE QR & ADMIN APPROVAL
 # =========================================================
 async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
-    """
-    Displays Premium Channel List with 2 buttons side-by-side per row + [🔙 Back] button.
-    """
+    if not BOT_CONFIG.get("premium_enabled", True):
+        await tg_async(
+            token,
+            "sendMessage",
+            {"chat_id": chat_id, "text": "⚠️ <b>Premium section is currently disabled by Admin.</b>", "parse_mode": "HTML"},
+        )
+        return
+
     await clear_previous_private_msgs(token, bot_id, chat_id)
 
     lines = [
@@ -1316,8 +1335,8 @@ async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
     buttons = []
     row = []
     for cid, ch in PREMIUM_CHANNELS.items():
-        vid_cnt = len(ch.get("videos", []))
-        lines.append(f"• <b>{ch['name']}</b> ({vid_cnt} Videos) — <i>{ch.get('desc', '')}</i>")
+        item_cnt = len(ch.get("videos", []))
+        lines.append(f"• <b>{ch['name']}</b> ({item_cnt} Items) — <i>{ch.get('desc', '')}</i>")
         row.append({"text": f"💎 {ch['name']}", "callback_data": f"prem_ch:{cid}"})
         if len(row) == 2:
             buttons.append(row)
@@ -1342,7 +1361,8 @@ async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
 
 
 async def send_channel_plans_card(token: str, bot_id: int, chat_id: int, channel_id: str):
-    """Displays subscription plans (2 per row side-by-side) + [🔙 Back] button."""
+    if not BOT_CONFIG.get("premium_enabled", True):
+        return
     ch = PREMIUM_CHANNELS.get(channel_id)
     if not ch:
         return
@@ -1353,8 +1373,8 @@ async def send_channel_plans_card(token: str, bot_id: int, chat_id: int, channel
     text = (
         f"💎 <b>{ch['name']} — Subscription Plans</b>\n\n"
         f"📝 {ch.get('desc', '')}\n"
-        f"🎬 <b>Total Exclusive Videos:</b> <code>{len(ch.get('videos', []))}</code>\n"
-        "🔒 <i>Protected HD Streaming • 20 Videos Per Batch • Instant Activation</i>\n\n"
+        f"🎬 <b>Total Exclusive Contents:</b> <code>{len(ch.get('videos', []))}</code>\n"
+        "🔒 <i>Protected Content • 20 Items Per Batch • Instant Activation</i>\n\n"
         "👇 <b>Choose your plan below:</b>"
     )
 
@@ -1385,10 +1405,6 @@ async def send_channel_plans_card(token: str, bot_id: int, chat_id: int, channel
 
 
 async def auto_expire_qr_after_5_mins(token: str, bot_id: int, chat_id: int, qr_msg_id: int, channel_id: str):
-    """
-    Waits 5 minutes (300 seconds). If the QR payment message is still active and payment proof
-    has not been submitted yet, automatically deletes the QR card and shows the Plan Select screen.
-    """
     await asyncio.sleep(300)
     flow = USER_PAYMENT_FLOW.get(str(chat_id))
     if flow and flow.get("qr_msg_id") == qr_msg_id:
@@ -1398,7 +1414,6 @@ async def auto_expire_qr_after_5_mins(token: str, bot_id: int, chat_id: int, qr_
 
 
 async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id: str, plan_idx: int):
-    """Displays Payment QR code (auto-deletes after 5 mins & returns to Plan Select), Copy UPI, and Submit Proof."""
     ch = PREMIUM_CHANNELS.get(channel_id)
     if not ch or plan_idx >= len(ch.get("plans", [])):
         return
@@ -1581,7 +1596,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# VIDEO DELIVERY ENGINES (FREE 5-BATCH & PROTECTED PREMIUM 20-BATCH)
+# CONTENT DELIVERY ENGINES (FREE 5-BATCH & PROTECTED PREMIUM 20-BATCH)
 # =========================================================
 async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_username: str):
     state = get_user_state(user_id)
@@ -1598,7 +1613,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
                 "chat_id": user_id,
                 "text": (
                     "🎬 <b>Free Reward Unlocked!</b>\n"
-                    "<i>(Videos will appear here as soon as Admin uploads them, or tap Premium below!)</i>"
+                    "<i>(Videos will appear here as soon as Admin uploads them!)</i>"
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": build_free_video_card_keyboard(user_id, bot_username),
@@ -1620,7 +1635,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
                 "text": (
                     "🔒 <b>Free Video Limit Reached!</b>\n\n"
                     f"You watched your batch of <b>{BOT_CONFIG['free_video_limit']}</b> videos.\n"
-                    "👉 <b>Add your bot to another group</b> for more free videos, or unlock <b>Premium</b>!"
+                    "👉 <b>Add your bot to another group</b> for more free videos!"
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": build_free_video_card_keyboard(user_id, bot_username),
@@ -1645,7 +1660,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
         ) + (
             f"🎬 <b>Free Reward Video #{sent_count}</b>\n\n"
             "✨ <b>Watch unlimited videos in one place!</b>\n"
-            "👇 <i>Tap iOS WebApp, Android App, or Premium below:</i>"
+            "👇 <i>Tap iOS WebApp, Android App, or Unlock More below:</i>"
         )
 
         bot_cache = vid_item.setdefault("bot_file_ids", {})
@@ -1695,7 +1710,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
             "chat_id": user_id,
             "text": (
                 f"✅ <b>Delivered {sent_count} Free Videos!</b>\n"
-                "🔒 <i>Videos are now re-locked. Add your bot to another group to unlock more, or upgrade to Premium!</i>"
+                "🔒 <i>Videos are now re-locked. Add your bot to another group to unlock more!</i>"
             ),
             "parse_mode": "HTML",
             "reply_markup": build_free_video_card_keyboard(user_id, bot_username),
@@ -1705,7 +1720,14 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
         await track_private_msg(p_bot_id, user_id, r_done["result"]["message_id"])
 
 
-async def deliver_premium_channel_videos(personal_token: str, user_id: int, bot_username: str, channel_id: str):
+async def deliver_premium_channel_contents(personal_token: str, user_id: int, bot_username: str, channel_id: str):
+    """
+    Delivers 20 protected items (Videos AND/OR Written Story Scripts) from the selected Premium Channel.
+    Deletes previous channel items when switching channels or tapping Next Video.
+    """
+    if not BOT_CONFIG.get("premium_enabled", True):
+        return
+
     active_subs = get_active_user_subscriptions(user_id)
     if channel_id not in active_subs:
         await send_premium_channel_store(personal_token, 0, user_id)
@@ -1715,7 +1737,6 @@ async def deliver_premium_channel_videos(personal_token: str, user_id: int, bot_
     if not ch:
         return
 
-    # Delete previous premium videos when switching channels or fetching next 20 batch
     await clear_user_premium_videos(user_id)
 
     st = get_user_state(user_id)
@@ -1730,7 +1751,7 @@ async def deliver_premium_channel_videos(personal_token: str, user_id: int, bot_
                 "chat_id": user_id,
                 "text": (
                     f"💎 <b>{ch['name']} — Active VIP Access</b>\n\n"
-                    "<i>Admin is uploading new videos to this channel. Tap Next Video shortly!</i>"
+                    "<i>Admin is uploading new videos & stories to this channel. Tap Next Video shortly!</i>"
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": build_premium_video_keyboard(channel_id, bot_username),
@@ -1745,55 +1766,80 @@ async def deliver_premium_channel_videos(personal_token: str, user_id: int, bot_
 
     sub_info = active_subs[channel_id]
     batch_limit = BOT_CONFIG.get("premium_batch_limit", 20)
-    video_kb = build_premium_video_keyboard(channel_id, bot_username)
+    item_kb = build_premium_video_keyboard(channel_id, bot_username)
 
     sent_count = 0
     for _ in range(batch_limit):
-        vid_item = pool[sub_info["idx"] % len(pool)]
+        item = pool[sub_info["idx"] % len(pool)]
         sub_info["idx"] += 1
         sent_count += 1
 
-        custom_cap = (vid_item.get("caption") or "").strip()
-        cap = (
-            f"{custom_cap}\n\n" if custom_cap else ""
-        ) + (
-            f"💎 <b>{ch['name']}</b> • Video #{sent_count}\n"
-            "🔒 <i>VIP Protected Content (Forwarding & Saving Disabled)</i>"
-        )
-
-        bot_cache = vid_item.setdefault("bot_file_ids", {})
-        cached_p_file_id = bot_cache.get(bot_username)
-
+        item_type = item.get("type", "video")
         sent_res = None
-        if cached_p_file_id:
+
+        # CASE A: Written Story Script / Text Chapter
+        if item_type == "story" or (not item.get("file_id") and item.get("text")):
+            story_body = item.get("text", "")
+            story_msg = (
+                f"📖 <b>{ch['name']} — Episode #{sent_count}</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"{story_body}\n\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🔒 <i>VIP Protected Story (Forwarding & Copying Disabled)</i>"
+            )
             sent_res = await tg_async(
                 personal_token,
-                "sendVideo",
+                "sendMessage",
                 {
                     "chat_id": user_id,
-                    "video": cached_p_file_id,
-                    "caption": cap,
+                    "text": story_msg[:4090],
                     "parse_mode": "HTML",
                     "protect_content": True,
-                    "reply_markup": video_kb,
+                    "reply_markup": item_kb,
                 },
             )
-
-        if not sent_res or not sent_res.get("ok"):
-            sent_res = await asyncio.to_thread(
-                relay_video_via_personal_bot_sync,
-                BOT_CONFIG["master_token"],
-                personal_token,
-                vid_item["file_id"],
-                user_id,
-                cap,
-                video_kb,
-                True,
+        # CASE B: Protected Video
+        else:
+            custom_cap = (item.get("caption") or "").strip()
+            cap = (
+                f"{custom_cap}\n\n" if custom_cap else ""
+            ) + (
+                f"💎 <b>{ch['name']}</b> • Video #{sent_count}\n"
+                "🔒 <i>VIP Protected Content (Forwarding & Saving Disabled)</i>"
             )
-            if sent_res.get("ok"):
-                new_p_id = sent_res.get("result", {}).get("video", {}).get("file_id")
-                if new_p_id:
-                    bot_cache[bot_username] = new_p_id
+
+            bot_cache = item.setdefault("bot_file_ids", {})
+            cached_p_file_id = bot_cache.get(bot_username)
+
+            if cached_p_file_id:
+                sent_res = await tg_async(
+                    personal_token,
+                    "sendVideo",
+                    {
+                        "chat_id": user_id,
+                        "video": cached_p_file_id,
+                        "caption": cap,
+                        "parse_mode": "HTML",
+                        "protect_content": True,
+                        "reply_markup": item_kb,
+                    },
+                )
+
+            if not sent_res or not sent_res.get("ok"):
+                sent_res = await asyncio.to_thread(
+                    relay_video_via_personal_bot_sync,
+                    BOT_CONFIG["master_token"],
+                    personal_token,
+                    item["file_id"],
+                    user_id,
+                    cap,
+                    item_kb,
+                    True,
+                )
+                if sent_res.get("ok"):
+                    new_p_id = sent_res.get("result", {}).get("video", {}).get("file_id")
+                    if new_p_id:
+                        bot_cache[bot_username] = new_p_id
 
         if sent_res and sent_res.get("ok"):
             ACTIVE_PREMIUM_MSGS.setdefault(str(user_id), []).append(
@@ -1839,16 +1885,18 @@ async def prune_deleted_user_bots():
 def get_admin_panel():
     status_icon = "🟢 ON (Active)" if BOT_CONFIG["bot_active"] else "🔴 OFF (Paused)"
     toggle_label = "🔴 Turn Bot OFF" if BOT_CONFIG["bot_active"] else "🟢 Turn Bot ON"
+    prem_status = "🟢 ENABLED" if BOT_CONFIG.get("premium_enabled", True) else "🔴 DISABLED"
     total_user_bots = sum(len(v) for v in USER_BOTS.values())
-    total_prem_vids = sum(len(ch.get("videos", [])) for ch in PREMIUM_CHANNELS.values())
+    total_prem_items = sum(len(ch.get("videos", [])) for ch in PREMIUM_CHANNELS.values())
 
     text = (
         "🛠 <b>MASTER ADMIN CONTROL PANEL</b>\n"
         f"👤 <b>Admin ID:</b> <code>{ADMIN_ID}</code>\n"
         f"📡 <b>Bot Status:</b> {status_icon}\n"
+        f"💎 <b>Premium Feature:</b> {prem_status}\n"
         f"🤖 <b>Active User Personal Bots:</b> <code>{total_user_bots}</code>\n"
         f"🎬 <b>Free Videos Pool:</b> <code>{len(FREE_VIDEOS)}</code> (Batch: <code>{BOT_CONFIG['free_video_limit']}</code>)\n"
-        f"💎 <b>Premium Channels:</b> <code>{len(PREMIUM_CHANNELS)}</code> (Total Videos: <code>{total_prem_vids}</code>)\n"
+        f"📺 <b>Premium Channels:</b> <code>{len(PREMIUM_CHANNELS)}</code> (Total Items: <code>{total_prem_items}</code>)\n"
         f"🏦 <b>UPI ID:</b> <code>{BOT_CONFIG['upi_id']}</code>\n\n"
         "👇 <b>Tap any button below to view current value & manage:</b>"
     )
@@ -1878,7 +1926,7 @@ def get_admin_panel():
             ],
             [
                 {"text": "🎬 Upload Free Videos", "callback_data": "adm:upload_free"},
-                {"text": "💎 Premium Channels & Videos", "callback_data": "adm:prem_menu"},
+                {"text": "💎 Premium Channels & Content", "callback_data": "adm:prem_menu"},
             ],
             [
                 {"text": "🔢 Free/Premium Batch Limit", "callback_data": "adm:edit_limits"},
@@ -1894,15 +1942,29 @@ def get_admin_panel():
 
 
 def get_admin_premium_menu():
-    lines = ["💎 <b>PREMIUM CHANNELS & CONTENT MANAGER</b>\n"]
-    buttons = []
+    is_enabled = BOT_CONFIG.get("premium_enabled", True)
+    toggle_btn_text = (
+        "🔴 Disable Premium Button"
+        if is_enabled
+        else "🟢 Enable Premium Button"
+    )
+    status_line = "🟢 <b>ENABLED</b> (Premium button is visible to users)" if is_enabled else "🔴 <b>DISABLED</b> (Premium button is hidden)"
+
+    lines = [
+        "💎 <b>PREMIUM CHANNELS & CONTENT MANAGER</b>\n",
+        f"⚙️ <b>Feature Status:</b> {status_line}\n",
+    ]
+    buttons = [
+        [{"text": toggle_btn_text, "callback_data": "adm:toggle_prem"}]
+    ]
+
     for cid, ch in PREMIUM_CHANNELS.items():
         v_cnt = len(ch.get("videos", []))
         p_cnt = len(ch.get("plans", []))
-        lines.append(f"• <b>{ch['name']}</b> — {p_cnt} Plans | {v_cnt} Videos")
+        lines.append(f"• <b>{ch['name']}</b> — {p_cnt} Plans | {v_cnt} Videos/Stories")
         buttons.append(
             [
-                {"text": f"📤 Upload to {ch['name']}", "callback_data": f"adm:up_pch:{cid}"},
+                {"text": f"📤 Upload ({ch['name']})", "callback_data": f"adm:up_pch:{cid}"},
                 {"text": f"⚙️ Plans ({ch['name']})", "callback_data": f"adm:pl_pch:{cid}"},
             ]
         )
@@ -1923,6 +1985,15 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Bot is now {'ON 🟢' if BOT_CONFIG['bot_active'] else 'OFF 🔴'}"})
         text, kb = get_admin_panel()
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML", "reply_markup": kb})
+        return
+
+    if action == "toggle_prem":
+        BOT_CONFIG["premium_enabled"] = not BOT_CONFIG.get("premium_enabled", True)
+        save_db(sync_cloud=True)
+        state_msg = "Premium Button ENABLED 🟢" if BOT_CONFIG["premium_enabled"] else "Premium Button DISABLED 🔴"
+        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": state_msg})
+        t, kb = get_admin_premium_menu()
+        await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
         return
 
     if action == "close":
@@ -1980,10 +2051,12 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "text": (
-                    f"📤 <b>UPLOAD VIDEOS TO: {ch['name']}</b>\n"
-                    f"🎬 Current Videos in {ch['name']}: <code>{len(ch.get('videos', []))}</code>\n\n"
-                    "👇 <b>Send or forward videos now!</b> Every video will be saved ONLY to this channel.\n"
-                    "<i>(Send <code>clear</code> to empty this channel's videos)</i>"
+                    f"📤 <b>UPLOAD VIDEOS OR STORY SCRIPTS TO: {ch['name']}</b>\n"
+                    f"🎬 Current Items in {ch['name']}: <code>{len(ch.get('videos', []))}</code>\n\n"
+                    "👇 <b>Send Videos OR type/paste a Written Story Script now!</b>\n"
+                    "• Every video or written story will be archived in Storage Channel & shown ONLY to subscribers of <b>"
+                    f"{ch['name']}</b>.\n"
+                    "• <i>(Send <code>clear</code> to empty this channel's items)</i>"
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
@@ -2075,7 +2148,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
             f"• Custom QR Uploaded: <b>{'Yes ✅' if BOT_CONFIG.get('qr_file_id') else 'Using Default URL'}</b>\n\n"
             "✍️ <b>Send your new UPI ID (e.g. <code>name@okicici</code>) OR send your Payment QR Code photo directly!</b>"
         ),
-        "upload_free": f"🎬 <b>FREE REWARD VIDEOS POOL (Current: {len(FREE_VIDEOS)})</b>\n\n📤 <b>Send or forward videos now!</b> (Send <code>clear</code> to reset)",
+        "upload_free": f"🎬 <b>FREE REWARD VIDEOS POOL (Current: {len(FREE_VIDEOS)})</b>\n\n📤 <b>Send or forward videos now!</b> (They will be stored in Storage Channel automatically. Send <code>clear</code> to reset)",
         "edit_limits": f"🔢 <b>CURRENT BATCH LIMITS:</b>\nFree Batch: <code>{BOT_CONFIG['free_video_limit']}</code> | Premium Batch: <code>{BOT_CONFIG['premium_batch_limit']}</code>\n\n✍️ <b>Send new limits as <code>Free | Premium</code> (e.g. <code>5 | 20</code>):</b>",
         "edit_channel": f"📢 <b>CURRENT STORAGE CHANNEL ID:</b>\n<code>{BOT_CONFIG['storage_channel_id'] or 'Not Set'}</code>\n\n✍️ <b>Send Private Channel ID (e.g. <code>-1006008169219</code>):</b>",
         "add_pbot": "➕ <b>RESTORE / START A PERSONAL BOT TOKEN:</b>\n\n✍️ <b>Send the Personal Bot Token (e.g. <code>123456:ABC...</code>) to activate it live:</b>",
@@ -2098,11 +2171,6 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
 
 
 async def handle_admin_payment_decision(token: str, chat_id: int, message_id: int, cb_id: str, data: str):
-    """
-    When Admin taps ✅ Approve or ❌ Decline:
-    - Automatically deletes the submitted payment proof message from Admin's chat!
-    - Activates subscription & delivers 20 protected videos (or shows clean Failed card on Decline).
-    """
     action, pay_id = data.split(":", 1)
     pay = PENDING_PAYMENTS.pop(pay_id, None)
     if not pay:
@@ -2122,7 +2190,6 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
         "answerCallbackQuery",
         {"callback_query_id": cb_id, "text": "✅ Approved!" if action == "pay_ok" else "❌ Declined!"},
     )
-    # Automatically delete the submitted payment message from Admin's chat
     await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
     me_p = await tg_async(p_token, "getMe")
@@ -2138,8 +2205,8 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
         save_db(sync_cloud=True)
 
         await clear_previous_private_msgs(p_token, p_bot_id, uid)
-        await set_personal_bot_bottom_keyboard_silently(p_token, uid)
 
+        # Attach persistent bottom menu directly to the Approval message so it stays visible!
         r_ok = await tg_async(
             p_token,
             "sendMessage",
@@ -2149,15 +2216,16 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
                     f"🎉 <b>VIP Subscription Approved & Activated!</b>\n\n"
                     f"📺 <b>Channel:</b> {ch_name}\n"
                     f"⏳ <b>Plan:</b> {pay['plan_label']} ({pay['price']})\n"
-                    f"🎬 <b>Sending {BOT_CONFIG['premium_batch_limit']} Exclusive Protected Videos now...</b>"
+                    f"🎬 <b>Sending {BOT_CONFIG['premium_batch_limit']} Exclusive Protected Items now...</b>"
                 ),
                 "parse_mode": "HTML",
+                "reply_markup": build_personal_bot_bottom_keyboard(uid),
             },
         )
         if r_ok.get("ok") and p_bot_id:
             await track_private_msg(p_bot_id, uid, r_ok["result"]["message_id"])
 
-        await deliver_premium_channel_videos(p_token, uid, p_username, ch_id)
+        await deliver_premium_channel_contents(p_token, uid, p_username, ch_id)
 
     else:
         await clear_previous_private_msgs(p_token, p_bot_id, uid)
@@ -2193,6 +2261,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         return False
 
     chat_id = msg["chat"]["id"]
+    msg_id = msg.get("message_id", 0)
     is_private = msg["chat"].get("type") == "private"
     text_in = (msg.get("text") or "").strip()
     pending = admin_pending_action.get(ADMIN_ID)
@@ -2207,6 +2276,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
     if msg.get("photo") and pending == "edit_upi_qr" and is_private:
         BOT_CONFIG["qr_file_id"] = msg["photo"][-1]["file_id"]
+        await archive_media_to_storage_channel(chat_id, msg_id, "QR_CODE")
         save_db(sync_cloud=True)
         admin_pending_action.pop(ADMIN_ID, None)
         t, kb = get_admin_panel()
@@ -2218,21 +2288,26 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         fname = (doc.get("file_name") or "").lower()
         if fname.endswith(".apk") or pending == "edit_apk":
             BOT_CONFIG["apk_file_id"] = doc["file_id"]
+            await archive_media_to_storage_channel(chat_id, msg_id, "APK_FILE")
             save_db(sync_cloud=True)
             admin_pending_action.pop(ADMIN_ID, None)
             t, kb = get_admin_panel()
             await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": f"✅ <b>APK Updated!</b> (<code>{doc.get('file_name')}</code>)\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
             return True
 
+    # Direct Video Upload (Free Pool OR Specific Premium Channel) -> Archives to Storage Channel too!
     vid = msg.get("video")
     if vid and pending and (pending == "upload_free" or pending.startswith("up_pch:")):
         entry = {
+            "type": "video",
             "file_id": vid["file_id"],
+            "text": "",
             "caption": msg.get("caption") or "",
             "bot_file_ids": {},
         }
         if pending == "upload_free":
             FREE_VIDEOS.append(entry)
+            await archive_media_to_storage_channel(chat_id, msg_id, "FREE_VIDEO")
             total = len(FREE_VIDEOS)
             save_db(sync_cloud=True)
             await tg_async(
@@ -2240,7 +2315,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
                 "sendMessage",
                 {
                     "chat_id": chat_id,
-                    "text": f"✅ <b>Added to Free Reward Videos!</b> (Total: <code>{total}</code>)\nSend more videos or tap Back.",
+                    "text": f"✅ <b>Added to Free Reward Videos & Storage Channel!</b> (Total: <code>{total}</code>)\nSend more videos or tap Back.",
                     "parse_mode": "HTML",
                     "reply_markup": back_kb,
                 },
@@ -2251,17 +2326,45 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             ch = PREMIUM_CHANNELS.get(cid)
             if ch:
                 ch.setdefault("videos", []).append(entry)
+                await archive_media_to_storage_channel(chat_id, msg_id, f"PREM_{cid}")
                 save_db(sync_cloud=True)
                 await tg_async(
                     token,
                     "sendMessage",
                     {
                         "chat_id": chat_id,
-                        "text": f"✅ <b>Added to {ch['name']}!</b> (Total Videos in {ch['name']}: <code>{len(ch['videos'])}</code>)\nSend more videos or tap Back.",
+                        "text": f"✅ <b>Video Added to {ch['name']} & Storage Channel!</b> (Total Items: <code>{len(ch['videos'])}</code>)\nSend more videos/stories or tap Back.",
                         "parse_mode": "HTML",
                         "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
                     },
                 )
+            return True
+
+    # Direct Written Story Script Upload inside Premium Channel Upload mode!
+    if pending and pending.startswith("up_pch:") and text_in and text_in.lower() != "clear":
+        cid = pending.split(":", 1)[1]
+        ch = PREMIUM_CHANNELS.get(cid)
+        if ch:
+            story_entry = {
+                "type": "story",
+                "file_id": "",
+                "text": text_in,
+                "caption": "",
+                "bot_file_ids": {},
+            }
+            ch.setdefault("videos", []).append(story_entry)
+            await archive_media_to_storage_channel(chat_id, msg_id, f"STORY_{cid}")
+            save_db(sync_cloud=True)
+            await tg_async(
+                token,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": f"📖 <b>Story Script Added to {ch['name']} & Storage Channel!</b> (Total Items: <code>{len(ch['videos'])}</code>)\nSend more stories/videos or tap Back.",
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
+                },
+            )
             return True
 
     if not pending or not text_in:
@@ -2283,7 +2386,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "🗑 <b>Channel videos cleared!</b>",
+                "text": "🗑 <b>Channel items cleared!</b>",
                 "parse_mode": "HTML",
                 "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
             },
@@ -2610,7 +2713,7 @@ async def bot_polling_worker(
         MASTER_BOT_USERNAME = bot_username
 
     await tg_async(token, "deleteWebhook", {"drop_pending_updates": drop_old})
-    logger.info("LIVE POLLING ACTIVE -> @%s (ID=%s, Personal=%s)", bot_username, bot_id, is_personal)
+    logger.info("LIVE POLLING ACTIVE -> @%s (ID=%s, Owner=%s, Personal=%s)", bot_username, bot_id, owner_id, is_personal)
 
     offset = 0
     while True:
@@ -2659,6 +2762,19 @@ async def bot_polling_worker(
 
                     if not is_personal and (cb_data.startswith("pay_ok:") or cb_data.startswith("pay_no:")) and uid == ADMIN_ID:
                         await handle_admin_payment_decision(token, c_chat_id, c_msg_id, cb_id, cb_data)
+                        continue
+
+                    # STRICT PRIVACY: Only the Personal Bot's true owner can use subscription/reward callbacks
+                    if is_personal and uid != owner_id:
+                        await tg_async(
+                            token,
+                            "answerCallbackQuery",
+                            {
+                                "callback_query_id": cb_id,
+                                "text": "🔒 This Personal Bot belongs to another user! Start Master Bot to create your own.",
+                                "show_alert": True,
+                            },
+                        )
                         continue
 
                     if cb_data == "copy_upi_info":
@@ -2719,7 +2835,7 @@ async def bot_polling_worker(
                             await track_private_msg(bot_id, c_chat_id, r_ask["result"]["message_id"])
                     elif cb_data.startswith("prem_next:") and uid:
                         cid = cb_data.split(":", 1)[1]
-                        await deliver_premium_channel_videos(token, uid, bot_username, cid)
+                        await deliver_premium_channel_contents(token, uid, bot_username, cid)
                     continue
 
                 # 3. Handle Group Added / Removed Events (`my_chat_member`)
@@ -2735,10 +2851,9 @@ async def bot_polling_worker(
                         if old_st in ("left", "kicked") and new_st in ("member", "administrator"):
                             register_bot_in_group(chat_id, bot_id, is_personal=is_personal)
 
-                            if is_personal and adder.get("id") != bot_id:
-                                adder_id = adder["id"]
+                            if is_personal and adder.get("id") == owner_id:
                                 adder_name = adder.get("first_name", "Friend")
-                                st = get_user_state(adder_id)
+                                st = get_user_state(owner_id)
                                 st["free_unlocked"] = True
                                 st["free_quota"] = BOT_CONFIG["free_video_limit"]
                                 save_db(sync_cloud=False)
@@ -2747,18 +2862,19 @@ async def bot_polling_worker(
                                     token,
                                     "sendMessage",
                                     {
-                                        "chat_id": adder_id,
+                                        "chat_id": owner_id,
                                         "text": (
                                             f"🎉 <b>Congratulations {adder_name}!</b>\n\n"
                                             "✅ Group ta bot add toubirakpagi thagatchari! Nanggi Reward Unlock tourabni.\n"
                                             f"🎬 Sending <b>{BOT_CONFIG['free_video_limit']} Free Reward Videos</b> now..."
                                         ),
                                         "parse_mode": "HTML",
+                                        "reply_markup": build_personal_bot_bottom_keyboard(owner_id),
                                     },
                                 )
                                 if r_g.get("ok"):
-                                    await track_private_msg(bot_id, adder_id, r_g["result"]["message_id"])
-                                await deliver_free_reward_videos(token, adder_id, bot_username)
+                                    await track_private_msg(bot_id, owner_id, r_g["result"]["message_id"])
+                                await deliver_free_reward_videos(token, owner_id, bot_username)
 
                         elif new_st in ("left", "kicked"):
                             unregister_bot_from_group(chat_id, bot_id)
@@ -2788,13 +2904,20 @@ async def bot_polling_worker(
                 first_name = sender.get("first_name", "Friend")
                 text_in = (msg.get("text") or "").strip()
 
-                # Check if user is submitting Payment Proof
+                # STRICT OWNER PRIVACY CHECK IN PERSONAL BOT PRIVATE CHAT:
+                # If ANY OTHER USER (uid != owner_id) messages or /starts this Personal Bot,
+                # NEVER reveal owner's subscriptions, rewards, or bottom menu — only reply with standard Main Media + Unlock Buttons!
+                if is_personal and is_private and uid != owner_id:
+                    await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=True)
+                    continue
+
+                # Check if owner is submitting Payment Proof
                 if is_private and await handle_user_payment_proof_submission(token, bot_id, bot_username, msg):
                     continue
 
-                # Handle Personal Bot Bottom Menu Buttons:
-                if is_personal and is_private and text_in:
-                    # 1. "➕ Unlock More" -> Clean delete previous messages & send ONLY direct Add-to-Group prompt (no extra message)
+                # Handle Personal Bot Bottom Menu Buttons (Owner Only):
+                if is_personal and is_private and uid == owner_id and text_in:
+                    # 1. "➕ Unlock More" -> Delete previous messages & send ONLY direct Add-to-Group button (no extra text)
                     if text_in == "➕ Unlock More":
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                         add_grp_url = f"https://t.me/{bot_username}?startgroup=unlock"
@@ -2815,7 +2938,7 @@ async def bot_polling_worker(
                             await track_private_msg(bot_id, chat_id, r_direct["result"]["message_id"])
                         continue
 
-                    # 2. "💎 Premium" or "🛒 Buy Premium" -> Clean delete previous messages & open Premium Store
+                    # 2. "💎 Premium" or "🛒 Buy Premium" -> Open Premium Store
                     if text_in in ("💎 Premium", "🛒 Buy Premium"):
                         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
                         await send_premium_channel_store(token, bot_id, chat_id)
@@ -2832,7 +2955,7 @@ async def bot_polling_worker(
                                 break
                         if matched_cid:
                             await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
-                            await deliver_premium_channel_videos(token, uid, bot_username, matched_cid)
+                            await deliver_premium_channel_contents(token, uid, bot_username, matched_cid)
                             continue
 
                 # Handle Bottom Bar Buttons in Master Bot Private Chat: [🔓 Unlock Access] & [➕ Unlock More]
@@ -2906,16 +3029,16 @@ async def bot_polling_worker(
                             await send_managed_bot_prompt(token, chat_id, first_name, skip_existing_check=True)
                         continue
 
-                    # PERSONAL BOT PRIVATE START:
-                    if is_personal and is_private:
+                    # PERSONAL BOT PRIVATE START (OWNER ONLY):
+                    if is_personal and is_private and uid == owner_id:
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                         await send_main_media_reply(token, bot_id, bot_username, msg, is_personal=True)
-                        await set_personal_bot_bottom_keyboard_silently(token, uid)
                         st = get_user_state(uid)
                         st["free_unlocked"] = True
                         st["free_quota"] = BOT_CONFIG["free_video_limit"]
                         save_db(sync_cloud=False)
 
+                        # Attach persistent bottom reply keyboard directly to the Unlock Welcome message!
                         r_un = await tg_async(
                             token,
                             "sendMessage",
@@ -2927,6 +3050,7 @@ async def bot_polling_worker(
                                     f"🎬 Sending <b>{BOT_CONFIG['free_video_limit']} Reward Videos</b> below..."
                                 ),
                                 "parse_mode": "HTML",
+                                "reply_markup": build_personal_bot_bottom_keyboard(uid),
                             },
                         )
                         if r_un.get("ok"):
@@ -2959,7 +3083,6 @@ async def bot_polling_worker(
 # =========================================================
 async def async_main():
     load_db()
-    # Automatically restore Personal Bots, Channels, Plans & Videos from Storage Channel on startup!
     await restore_state_from_storage_channel()
     asyncio.create_task(subscription_expiry_watchdog())
 
@@ -2982,6 +3105,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + CLOUD-SYNCED VIP ENGINE STARTED")
+    print("RAW MULTI-BOT + OWNER PRIVACY + STORY/VIP ENGINE STARTED")
     print("==========================================================")
     asyncio.run(async_main())
