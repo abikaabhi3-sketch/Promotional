@@ -2,8 +2,8 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
-import sys
 import threading
 import time
 import urllib.request
@@ -12,7 +12,6 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
-    KeyboardButtonRequestManagedBot,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
     Update,
@@ -20,33 +19,34 @@ from telegram import (
 )
 from telegram.constants import ChatMemberStatus, ChatType
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
-    TypeHandler,
     filters,
 )
 
 # =========================================================
 # CORE CONFIGURATION
 # =========================================================
-DEFAULT_TOKEN = "9139653672:AAE8LJZhzQ-G-LfD6BGe3HM9Ae1ubJRImEA"
+MASTER_TOKEN = os.environ.get("BOT_TOKEN", "9139653672:AAE8LJZhzQ-G-LfD6BGe3HM9Ae1ubJRImEA")
 ADMIN_ID = 8844973990
 RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 
 # =========================================================
-# IN-MEMORY CONFIG & REGISTRY (ZERO RENDER DISK STORAGE)
+# DYNAMIC CONFIGURATION (EDITABLE LIVE VIA /admin)
 # =========================================================
 BOT_CONFIG = {
-    "main_token": os.environ.get("BOT_TOKEN", DEFAULT_TOKEN),
+    "master_token": MASTER_TOKEN,
     "bot_active": True,
+    "storage_channel_id": "",  # Optional: Private channel ID (e.g. -1001234567890) for multi-bot video sharing
     "caption_text": (
         "Hello {mention} 👋\n\n"
         "Manipur New Local Special Free — Loi yengba yarabne, apamba khudingmak ywrabne ✅ 🎉\n\n"
-        "👇 <b>Tap the buttons below to watch, install, or unlock:</b>"
+        "👇 <b>Tap the buttons below to watch, unlock, or install:</b>"
     ),
     "image_url": "https://i.ibb.co/j9p0TG0Z/IMG-20260616-200109-211.jpg",
     "video_url": "https://collectionstorage-collection-streamer.hf.space/153/video-2026-04-04_08-34-57.mp4?hash=bd3beb",
@@ -57,20 +57,41 @@ BOT_CONFIG = {
     "apk_file_id": None,
     "btn3_name": "🔓 Share & Unlock",
     "unlock_url": "https://t.me/+4ZhQCMSJ2jNlOTg1",
-    "unlock_video_file_id": None,
-    "premium_video_file_id": None,
+    "free_video_limit": 5,      # How many Free Reward videos to send before relock
+    "premium_video_limit": 5,   # How many Premium videos to send before relock
 }
 
+# =========================================================
+# BOUNDED IN-MEMORY DATABASE (ZERO DISK STORAGE USED)
+# =========================================================
 MAX_CACHE_SIZE = 5000
-user_managed_bots = {}   # {user_id: {"token": str, "username": str, "bot_id": int, "groups": set(), "stage": int}}
-running_child_tokens = set()
+
+# Media pools stored as list of dicts: {"file_id": str, "channel_msg_id": int | None, "caption": str}
+FREE_VIDEOS = []
+PREMIUM_VIDEOS = []
+
+# User personal bots: {user_id: [{"token": str, "username": str, "name": str, "mode": "free"|"premium"}]}
+USER_BOTS = {}
+ACTIVE_BOT_APPS = {}  # {token: Application}
+BOT_OWNER_MAP = {}    # {bot_id: owner_user_id}
+
+# User unlock states:
+# {user_id: {"free_unlocked": bool, "free_quota": int, "free_idx": int,
+#            "premium_unlocked": bool, "premium_quota": int, "premium_idx": int,
+#            "pending_premium_bot": bool}}
+USER_STATES = {}
+
 last_messages = {}
 media_toggle = {}
 user_cooldown = {}
 admin_pending_action = {}
-MAIN_BOT_USERNAME = ""
+MASTER_BOT_USERNAME = ""
+MAIN_EVENT_LOOP = None
 COOLDOWN_SECONDS = 1
 
+# =========================================================
+# LOGGING (CONSOLE ONLY - ZERO RENDER DISK USED)
+# =========================================================
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -79,32 +100,115 @@ logger = logging.getLogger(__name__)
 
 
 def cleanup_memory():
-    if len(last_messages) > MAX_CACHE_SIZE:
-        last_messages.clear()
-    if len(media_toggle) > MAX_CACHE_SIZE:
-        media_toggle.clear()
-    if len(user_cooldown) > MAX_CACHE_SIZE:
-        user_cooldown.clear()
+    for store in (last_messages, media_toggle, user_cooldown):
+        if len(store) > MAX_CACHE_SIZE:
+            store.clear()
+
+
+def get_user_state(user_id: int) -> dict:
+    if user_id not in USER_STATES:
+        USER_STATES[user_id] = {
+            "free_unlocked": False,
+            "free_quota": 0,
+            "free_idx": 0,
+            "premium_unlocked": False,
+            "premium_quota": 0,
+            "premium_idx": 0,
+            "pending_premium_bot": False,
+        }
+    return USER_STATES[user_id]
+
+
+def reset_user_state(user_id: int):
+    USER_STATES[user_id] = {
+        "free_unlocked": False,
+        "free_quota": 0,
+        "free_idx": 0,
+        "premium_unlocked": False,
+        "premium_quota": 0,
+        "premium_idx": 0,
+        "pending_premium_bot": False,
+    }
+
+
+def generate_suggested_bot_identity(first_name: str, is_premium: bool = False):
+    clean_base = re.sub(r"[^a-zA-Z0-9]", "", (first_name or "user")).lower()[:10]
+    if not clean_base or not clean_base[0].isalpha():
+        clean_base = "user" + clean_base
+    rand_digits = random.randint(10000000, 99999999)
+    tag = "vip" if is_premium else ""
+    username = f"{clean_base}{tag}{rand_digits}bot"
+    display_name = f"{first_name or 'VIP'} {'Premium' if is_premium else 'Special'}"
+    return display_name, username
 
 
 # =========================================================
-# RAW TELEGRAM BOT API HELPER
+# RAW TELEGRAM API HELPER (FOR BOT API 9.6 MANAGED BOTS)
 # =========================================================
-def tg_api_call(token: str, method: str, payload: dict = None) -> dict:
-    url = f"https://api.telegram.org/bot{token}/{method}"
-    data = json.dumps(payload or {}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+def tg_api_call(token: str, method: str, payload: dict):
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/{method}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as err:
+        logger.error("TG API %s failed: %s", method, err)
+        return {"ok": False, "description": str(err)}
+
+
+async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str, is_premium: bool = False):
+    """Sends Telegram Bot API 9.6 KeyboardButtonRequestManagedBot prompt."""
+    display_name, suggested_username = generate_suggested_bot_identity(user_first_name, is_premium=is_premium)
+    req_id = random.randint(100000, 999999999)
+
+    btn_label = (
+        "💞 Create Personal Bot & Unlock Premium"
+        if is_premium
+        else "🤖 Create Personal Bot & Unlock"
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    prompt_text = (
+        "💞 <b>Step 1: Create Your Personal Premium Bot</b>\n\n"
+        f"👇 Tap <b>'{btn_label}'</b> below and press <b>Create</b> in the pop-up!\n"
+        f"✨ Auto-generated Username: <code>@{suggested_username}</code>\n"
+        "<i>(Once created, add your personal bot to any group to unlock Premium Videos!)</i>"
+        if is_premium
+        else
+        "🤖 <b>Create Your Personal Bot & Unlock Rewards!</b>\n\n"
+        f"👇 Tap <b>'{btn_label}'</b> below and press <b>Create</b> in the pop-up!\n"
+        f"✨ Auto-generated Username: <code>@{suggested_username}</code>\n"
+        "<i>(Your personal bot will auto-activate and unlock your reward videos immediately!)</i>"
+    )
+
+    payload = {
+        "chat_id": chat_id,
+        "text": prompt_text,
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "keyboard": [
+                [
+                    {
+                        "text": btn_label,
+                        "request_managed_bot": {
+                            "request_id": req_id,
+                            "suggested_name": display_name,
+                            "suggested_username": suggested_username,
+                        },
+                    }
+                ]
+            ],
+            "resize_keyboard": True,
+            "one_time_keyboard": True,
+        },
+    }
+    return await asyncio.to_thread(tg_api_call, token, "sendMessage", payload)
 
 
 # =========================================================
-# FUTURISTIC GLASSMORPHISM WEB INSTALLER
+# FUTURISTIC GLASSMORPHISM INSTALLER WEB SERVER
 # =========================================================
 web_app = Flask(__name__)
 
@@ -288,7 +392,7 @@ INSTALLER_HTML = """
         <div class="steps-box" id="installSteps">
             <strong>✅ Ready! How to Install on Device:</strong>
             1. Tap <b>Install App Now (v3.2)</b> above.<br>
-            2. The APK file is sent directly to your <b>Telegram Chat</b> (No extra browser needed).<br>
+            2. The APK file is pushed directly to your <b>Telegram Chat</b> (No extra browser needed).<br>
             3. Tap the APK file in chat & press <b>Install</b>!
         </div>
     </div>
@@ -296,7 +400,7 @@ INSTALLER_HTML = """
     <script>
         const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
         let userId = "{{ uid }}";
-        const targetBot = "{{ target_bot }}";
+        const targetBot = "{{ bot_username }}";
 
         if (tg) {
             tg.ready();
@@ -369,17 +473,17 @@ INSTALLER_HTML = """
 
 @web_app.route("/")
 def home():
-    return "Ningthibi Leikol Multi-Bot System is Running!"
+    return f"Ningthibi Leikol Multi-Bot Engine Active! Managed Bots Running: {len(ACTIVE_BOT_APPS)}"
 
 
 @web_app.route("/install")
 def install_page():
     uid = request.args.get("uid", "")
-    bname = request.args.get("bot", "") or MAIN_BOT_USERNAME
+    b_user = request.args.get("bot", MASTER_BOT_USERNAME)
     return render_template_string(
         INSTALLER_HTML,
         apk_url=BOT_CONFIG["apk_url"],
-        target_bot=bname,
+        bot_username=b_user,
         uid=uid,
     )
 
@@ -388,41 +492,45 @@ def install_page():
 def api_send_apk():
     data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
+    bot_username = data.get("bot_username", MASTER_BOT_USERNAME)
     if not user_id:
         return jsonify({"ok": False, "error": "Missing user_id"}), 400
 
-    uid_int = int(user_id)
-    # Use user's personal bot token if available, else Main Bot token
-    active_token = BOT_CONFIG["main_token"]
-    if uid_int in user_managed_bots and not BOT_CONFIG["apk_file_id"]:
-        active_token = user_managed_bots[uid_int]["token"]
+    # Find matching token for the bot the user interacted with
+    token_to_use = BOT_CONFIG["master_token"]
+    for uid_bots in USER_BOTS.values():
+        for b in uid_bots:
+            if b["username"].lower() == str(bot_username).lower():
+                token_to_use = b["token"]
+                break
 
-    doc_source = BOT_CONFIG["apk_file_id"] or BOT_CONFIG["apk_url"]
+    doc_source = (
+        BOT_CONFIG["apk_file_id"]
+        if (token_to_use == BOT_CONFIG["master_token"] and BOT_CONFIG["apk_file_id"])
+        else BOT_CONFIG["apk_url"]
+    )
     caption = (
         "✅ <b>Ningthibi Leikol App (v3.2 Pro)</b>\n\n"
         "📲 <b>Tap the APK file above & press Install!</b>\n"
         "<i>(Direct device installation — no extra browser required)</i>"
     )
 
-    try:
-        res = tg_api_call(
-            active_token,
-            "sendDocument",
-            {
-                "chat_id": uid_int,
-                "document": doc_source,
-                "caption": caption,
-                "parse_mode": "HTML",
-            },
-        )
-        if res.get("ok") and not BOT_CONFIG["apk_file_id"] and active_token == BOT_CONFIG["main_token"]:
-            doc_info = res.get("result", {}).get("document", {})
-            if doc_info.get("file_id"):
-                BOT_CONFIG["apk_file_id"] = doc_info["file_id"]
-        return jsonify({"ok": True})
-    except Exception as err:
-        logger.error("API sendDocument failed for %s: %s", user_id, err)
-        return jsonify({"ok": False, "error": str(err)}), 500
+    res = tg_api_call(
+        token_to_use,
+        "sendDocument",
+        {
+            "chat_id": int(user_id),
+            "document": doc_source,
+            "caption": caption,
+            "parse_mode": "HTML",
+        },
+    )
+    if res.get("ok") and token_to_use == BOT_CONFIG["master_token"] and not BOT_CONFIG["apk_file_id"]:
+        doc_id = res.get("result", {}).get("document", {}).get("file_id")
+        if doc_id:
+            BOT_CONFIG["apk_file_id"] = doc_id
+
+    return jsonify({"ok": res.get("ok", False)})
 
 
 def run_web():
@@ -431,25 +539,16 @@ def run_web():
 
 
 # =========================================================
-# BUTTON & KEYBOARD BUILDERS
+# BUTTON & REWARD MESSAGE BUILDERS
 # =========================================================
-def get_installer_url(user_id: int = 0, bot_username: str = None) -> str:
-    bname = bot_username or MAIN_BOT_USERNAME
+def get_installer_url(user_id: int = 0, bot_username: str = "") -> str:
+    b_user = bot_username or MASTER_BOT_USERNAME
     if RENDER_APP_URL:
-        return f"{RENDER_APP_URL}/install?uid={user_id}&bot={bname}"
+        return f"{RENDER_APP_URL}/install?uid={user_id}&bot={b_user}"
     return BOT_CONFIG["apk_url"]
 
 
-def build_create_bot_deeplink(user) -> str:
-    raw_name = (user.first_name or "ManipurSpecial").strip()
-    clean_slug = re.sub(r"[^a-zA-Z0-9]", "", raw_name).lower()[:12] or "user"
-    suggested_username = f"{clean_slug}{str(user.id)[-6:]}bot"
-    suggested_name = f"{raw_name[:20]} VIP"
-    encoded_name = urllib.request.quote(suggested_name)
-    return f"https://t.me/newbot/{MAIN_BOT_USERNAME}/{suggested_username}?name={encoded_name}"
-
-
-def main_buttons(bot_username: str, is_private: bool = True, user_id: int = 0, is_child_bot: bool = False):
+def main_buttons(bot_username: str, is_private: bool = True, user_id: int = 0, is_personal_bot: bool = False):
     installer_url = get_installer_url(user_id, bot_username)
 
     if is_private:
@@ -459,614 +558,313 @@ def main_buttons(bot_username: str, is_private: bool = True, user_id: int = 0, i
         btn1 = InlineKeyboardButton(BOT_CONFIG["btn1_name"], url=BOT_CONFIG["btn1_url"])
         btn2 = InlineKeyboardButton(BOT_CONFIG["btn2_name"], url=installer_url)
 
+    # In Group -> Share & Unlock redirects straight to Master Bot Private Start (?start=unlock)
+    # In Private -> Triggers personal bot creation / group add
     if not is_private:
-        # In Groups: Share & Unlock opens Main Bot in Private Chat
-        btn3 = InlineKeyboardButton(
-            BOT_CONFIG["btn3_name"],
-            url=f"https://t.me/{MAIN_BOT_USERNAME}?start=unlock_flow",
-        )
-    elif is_child_bot:
-        # In Personal Bot's Private Chat: Share & Unlock adds Personal Bot to any group
-        btn3 = InlineKeyboardButton(
-            BOT_CONFIG["btn3_name"],
-            url=f"https://t.me/{bot_username}?startgroup=unlock",
-        )
+        unlock_url = f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"
+        btn3 = InlineKeyboardButton(BOT_CONFIG["btn3_name"], url=unlock_url)
+    elif is_personal_bot:
+        add_grp_url = f"https://t.me/{bot_username}?startgroup=unlock"
+        btn3 = InlineKeyboardButton(BOT_CONFIG["btn3_name"], url=add_grp_url)
     else:
-        # In Main Bot's Private Chat: Share & Unlock creates Personal Bot
-        btn3 = InlineKeyboardButton(
-            BOT_CONFIG["btn3_name"],
-            callback_data="create_personal_bot",
-        )
+        btn3 = InlineKeyboardButton(BOT_CONFIG["btn3_name"], callback_data="trigger_create_bot")
 
     return InlineKeyboardMarkup([[btn1, btn2], [btn3]])
 
 
-def get_unlock_reward_content(user_name: str, user_id: int, child_username: str = None, is_premium: bool = False):
-    target_bot = child_username or MAIN_BOT_USERNAME
-    installer_url = get_installer_url(user_id, target_bot)
-
-    if is_premium:
-        text = (
-            f"💎 <b>VIP PREMIUM UNLOCKED ({user_name})!</b>\n\n"
-            f"🔥 Congratulations! Nanggi Personal Bot (@{target_bot}) group ama amuk add toubirakpagi "
-            "<b>All Premium Videos</b> unlock tourabni!\n"
-            "👇 <i>Enjoy your exclusive Premium reward below:</i>"
-        )
-        keyboard = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("🔓 Join Unlock", url=BOT_CONFIG["unlock_url"])],
-                [InlineKeyboardButton("📲 Download App", url=installer_url)],
-            ]
-        )
-    else:
-        text = (
-            f"🎉 <b>UNLOCK SUCCESSFUL ({user_name})!</b>\n\n"
-            "✅ Group ta bot add toubirakpagi thagatchari! Nanggi <b>Special Reward</b> unlock tourabni.\n"
-            "💎 <i>Want Ultra-VIP Premium Videos? Tap 'Unlock Premium 💞' and add your personal bot to one more group!</i>"
-        )
-        keyboard = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("🔓 Join Unlock", url=BOT_CONFIG["unlock_url"]),
-                    InlineKeyboardButton("📲 Download App", url=installer_url),
-                ],
-                [
-                    InlineKeyboardButton(
-                        "🔓 Unlock Premium 💞",
-                        callback_data="unlock_premium_flow",
-                    )
-                ],
-            ]
-        )
-    return text, keyboard
-
-
-# =========================================================
-# AUTO-SYNC USER'S PERSONAL BOT TOKEN VIA MANAGED BOT API
-# =========================================================
-def sync_user_managed_bot(user_id: int) -> dict | None:
-    """Checks if Telegram already has a Managed Bot created by this user and starts it if not running."""
-    if user_id in user_managed_bots:
-        info = user_managed_bots[user_id]
-        launch_child_bot_thread(info["token"], user_id, info["username"])
-        return info
-
-    try:
-        res = tg_api_call(BOT_CONFIG["main_token"], "getManagedBotToken", {"user_id": user_id})
-        child_token = res.get("result")
-        if child_token and ":" in child_token:
-            me_res = tg_api_call(child_token, "getMe", {})
-            bot_data = me_res.get("result", {})
-            child_username = bot_data.get("username", "")
-            child_bot_id = bot_data.get("id", 0)
-            if child_username:
-                info = {
-                    "token": child_token,
-                    "username": child_username,
-                    "bot_id": child_bot_id,
-                    "groups": set(),
-                    "stage": 0,
-                }
-                user_managed_bots[user_id] = info
-                launch_child_bot_thread(child_token, user_id, child_username)
-                logger.info("Auto-synced Personal Bot @%s for user %s", child_username, user_id)
-                return info
-    except Exception as err:
-        logger.debug("No managed bot synced yet for user %s: %s", user_id, err)
-    return None
-
-
-# =========================================================
-# SEND UNLOCK & PREMIUM VIDEOS VIA USER'S PERSONAL BOT
-# =========================================================
-async def deliver_stage_reward(user_id: int, user_name: str, is_premium: bool = False):
-    bot_info = sync_user_managed_bot(user_id)
-    child_token = bot_info["token"] if bot_info else BOT_CONFIG["main_token"]
-    child_username = bot_info["username"] if bot_info else MAIN_BOT_USERNAME
-
-    text, keyboard = get_unlock_reward_content(
-        user_name=user_name,
-        user_id=user_id,
-        child_username=child_username,
-        is_premium=is_premium,
+def get_free_unlock_keyboard(user_id: int, bot_username: str, is_private: bool = True):
+    installer_url = get_installer_url(user_id, bot_username)
+    dl_btn = (
+        InlineKeyboardButton("📲 Download App", web_app=WebAppInfo(url=installer_url))
+        if is_private
+        else InlineKeyboardButton("📲 Download App", url=installer_url)
+    )
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔓 Join Unlock", url=BOT_CONFIG["unlock_url"])],
+            [dl_btn, InlineKeyboardButton("💞 Unlock Premium", callback_data="unlock_premium_flow")],
+        ]
     )
 
-    video_file_id = (
-        BOT_CONFIG["premium_video_file_id"] if is_premium else BOT_CONFIG["unlock_video_file_id"]
+
+def get_premium_unlock_keyboard(user_id: int, bot_username: str, is_private: bool = True):
+    installer_url = get_installer_url(user_id, bot_username)
+    dl_btn = (
+        InlineKeyboardButton("📲 Download App", web_app=WebAppInfo(url=installer_url))
+        if is_private
+        else InlineKeyboardButton("📲 Download App", url=installer_url)
+    )
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔓 Join Unlock", url=BOT_CONFIG["unlock_url"])],
+            [dl_btn],
+        ]
     )
 
-    try:
-        if video_file_id:
-            try:
-                tg_api_call(
-                    child_token,
-                    "sendVideo",
-                    {
-                        "chat_id": user_id,
-                        "video": video_file_id,
-                        "caption": text,
-                        "parse_mode": "HTML",
-                        "reply_markup": keyboard.to_dict(),
-                    },
-                )
-                return
-            except Exception:
-                # Cross-bot file_id fallback: Main bot sends video, Personal bot sends unlock buttons
-                tg_api_call(
-                    BOT_CONFIG["main_token"],
-                    "sendVideo",
-                    {
-                        "chat_id": user_id,
-                        "video": video_file_id,
-                        "caption": f"🎬 <b>{'Premium' if is_premium else 'Special'} Unlock Video</b>",
-                        "parse_mode": "HTML",
-                    },
-                )
 
-        tg_api_call(
-            child_token,
+# =========================================================
+# VIDEO REWARD DELIVERY ENGINE (WITH AUTO-RELOCK QUOTA)
+# =========================================================
+async def deliver_reward_videos(
+    token: str,
+    user_id: int,
+    bot_username: str,
+    tier: str = "free",  # "free" or "premium"
+):
+    state = get_user_state(user_id)
+    pool = FREE_VIDEOS if tier == "free" else PREMIUM_VIDEOS
+    quota_key = "free_quota" if tier == "free" else "premium_quota"
+    idx_key = "free_idx" if tier == "free" else "premium_idx"
+    unlocked_key = "free_unlocked" if tier == "free" else "premium_unlocked"
+
+    if not pool:
+        await asyncio.to_thread(
+            tg_api_call,
+            token,
             "sendMessage",
             {
                 "chat_id": user_id,
-                "text": text,
+                "text": (
+                    f"🎬 <b>{tier.upper()} Reward Unlocked!</b>\n"
+                    "<i>(Admin has not uploaded videos to this pool yet. Check back shortly!)</i>"
+                ),
                 "parse_mode": "HTML",
-                "reply_markup": keyboard.to_dict(),
             },
         )
-    except Exception as err:
-        logger.warning("Personal bot DM failed for user %s (%s). Falling back to Main Bot.", user_id, err)
-        try:
-            tg_api_call(
-                BOT_CONFIG["main_token"],
-                "sendMessage",
+        return
+
+    quota = state[quota_key]
+    if quota <= 0:
+        state[unlocked_key] = False
+        relock_url = (
+            f"https://t.me/{bot_username}?startgroup=premium"
+            if tier == "premium"
+            else f"https://t.me/{bot_username}?startgroup=unlock"
+        )
+        await asyncio.to_thread(
+            tg_api_call,
+            token,
+            "sendMessage",
+            {
+                "chat_id": user_id,
+                "text": (
+                    f"🔒 <b>{tier.title()} Video Limit Reached!</b>\n\n"
+                    f"You have watched your batch of <b>{BOT_CONFIG[tier + '_video_limit']}</b> videos.\n"
+                    "👉 <b>Add your bot to another group</b> to unlock the next batch automatically!"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [{"text": "➕ Share & Unlock Next Batch", "url": relock_url}]
+                    ]
+                },
+            },
+        )
+        return
+
+    sent_count = 0
+    while state[quota_key] > 0 and pool:
+        vid_item = pool[state[idx_key] % len(pool)]
+        state[idx_key] += 1
+        state[quota_key] -= 1
+        sent_count += 1
+
+        cap = vid_item.get("caption") or f"🎬 <b>{tier.title()} Special Video #{sent_count}</b>"
+
+        # Method 1: Copy from Storage Channel (works across ALL Personal Bots!)
+        if BOT_CONFIG["storage_channel_id"] and vid_item.get("channel_msg_id"):
+            res = await asyncio.to_thread(
+                tg_api_call,
+                token,
+                "copyMessage",
                 {
                     "chat_id": user_id,
-                    "text": text,
+                    "from_chat_id": BOT_CONFIG["storage_channel_id"],
+                    "message_id": vid_item["channel_msg_id"],
+                    "caption": cap,
                     "parse_mode": "HTML",
-                    "reply_markup": keyboard.to_dict(),
                 },
             )
-        except Exception as main_err:
-            logger.error("Main bot fallback DM failed for %s: %s", user_id, main_err)
+            if res.get("ok"):
+                await asyncio.sleep(0.4)
+                continue
 
-
-# =========================================================
-# BACKGROUND RUNNER FOR USER PERSONAL BOTS (CHILD BOTS)
-# =========================================================
-async def run_child_bot_instance(token: str, owner_id: int, child_username: str):
-    """Runs each user's Personal Bot with the exact same display & functions as Main Bot."""
-    try:
-        child_app = ApplicationBuilder().token(token).build()
-
-        async def child_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            if not update.effective_chat:
-                return
-            user = update.effective_user
-
-            # Reset user's unlock stage if they cleared chat & restarted (/start)
-            if user and user.id in user_managed_bots and update.effective_chat.type == ChatType.PRIVATE:
-                if not (context.args and context.args[0] == "install"):
-                    user_managed_bots[user.id]["stage"] = 0
-                    user_managed_bots[user.id]["groups"].clear()
-
-            if context.args and context.args[0] == "install":
-                doc_source = BOT_CONFIG["apk_file_id"] or BOT_CONFIG["apk_url"]
-                await context.bot.send_document(
-                    chat_id=update.effective_chat.id,
-                    document=doc_source,
-                    filename="NingthibiLeikol_v3.2.apk",
-                    caption="✅ <b>Ningthibi Leikol App (v3.2 Pro)</b>\n📲 Tap the file above & press <b>Install</b>!",
-                    parse_mode="HTML",
-                )
-                return
-
-            await send_main_reply(update, context, is_child_bot=True, bot_uname=child_username)
-
-        async def child_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await send_main_reply(update, context, is_child_bot=True, bot_uname=child_username)
-
-        async def child_group_tracker(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            result = update.my_chat_member
-            if not result:
-                return
-            chat = result.chat
-            adder = result.from_user
-            old_s = result.old_chat_member.status
-            new_s = result.new_chat_member.status
-
-            if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-                was_out = old_s in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
-                is_in = new_s in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
-
-                if was_out and is_in and adder and not adder.is_bot:
-                    if adder.id not in user_managed_bots:
-                        user_managed_bots[adder.id] = {
-                            "token": token,
-                            "username": child_username,
-                            "bot_id": 0,
-                            "groups": set(),
-                            "stage": 0,
-                        }
-
-                    record = user_managed_bots[adder.id]
-                    record["groups"].add(chat.id)
-                    group_count = len(record["groups"])
-
-                    if group_count == 1 and record["stage"] < 1:
-                        record["stage"] = 1
-                        await deliver_stage_reward(adder.id, adder.first_name or "Friend", is_premium=False)
-                    elif group_count >= 2 and record["stage"] < 2:
-                        record["stage"] = 2
-                        await deliver_stage_reward(adder.id, adder.first_name or "Friend", is_premium=True)
-
-        async def child_unlock_premium_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            query = update.callback_query
-            if not query:
-                return
-            await query.answer()
-            add_link = f"https://t.me/{child_username}?startgroup=premium"
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(f"➕ Add @{child_username} to Another Group", url=add_link)]]
-            )
-            await query.message.reply_text(
-                "💎 <b>Unlock Premium 💞</b>\n\n"
-                f"👉 Tap the button below and add your Personal Bot (@{child_username}) to <b>1 more group</b> to unlock all Premium Videos automatically!",
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
-
-        child_app.add_handler(ChatMemberHandler(child_group_tracker, ChatMemberHandler.MY_CHAT_MEMBER))
-        child_app.add_handler(CommandHandler("start", child_start))
-        child_app.add_handler(CallbackQueryHandler(child_unlock_premium_cb, pattern="^unlock_premium_flow$"))
-        child_app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, child_all_messages))
-
-        await child_app.initialize()
-        await child_app.start()
-        # Drop pending updates so old queued messages don't spam, and start live polling immediately
-        await child_app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
-        logger.info("Personal Child Bot @%s is LIVE and polling for owner %s", child_username, owner_id)
-
-        while True:
-            await asyncio.sleep(10)
-
-    except Exception as err:
-        logger.error("Child bot @%s stopped with error: %s", child_username, err)
-        running_child_tokens.discard(token)
-
-
-def launch_child_bot_thread(token: str, owner_id: int, child_username: str):
-    if token in running_child_tokens:
-        return
-    running_child_tokens.add(token)
-
-    def _runner():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(run_child_bot_instance(token, owner_id, child_username))
-
-    threading.Thread(target=_runner, daemon=True).start()
-
-
-# =========================================================
-# SHARED MAIN MESSAGE REPLY ENGINE (MAIN BOT & CHILD BOTS)
-# =========================================================
-async def delete_old(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
-    key = f"{context.bot.id}:{chat_id}"
-    old_message_id = last_messages.get(key)
-    if not old_message_id:
-        return
-    try:
-        await context.bot.delete_message(chat_id=chat_id, message_id=old_message_id)
-    except Exception:
-        pass
-    finally:
-        last_messages.pop(key, None)
-
-
-async def send_main_reply(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    is_child_bot: bool = False,
-    bot_uname: str = None,
-):
-    if not update.effective_chat or not update.effective_message:
-        return
-
-    user = update.effective_user
-    if user and user.id == context.bot.id:
-        return
-
-    if not BOT_CONFIG["bot_active"]:
-        return
-
-    cleanup_memory()
-
-    chat_id = update.effective_chat.id
-    is_private = update.effective_chat.type == ChatType.PRIVATE
-    user_id = user.id if user else 0
-    active_bot_username = bot_uname or context.bot.username or MAIN_BOT_USERNAME
-
-    cd_key = f"{context.bot.id}:{chat_id}"
-    now = time.time()
-    if now - user_cooldown.get(cd_key, 0) < COOLDOWN_SECONDS:
-        return
-    user_cooldown[cd_key] = now
-
-    if user:
-        name = user.first_name or "Friend"
-        mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-    elif update.effective_message.sender_chat:
-        chat_title = update.effective_message.sender_chat.title or "Member"
-        mention = f"<b>{chat_title}</b>"
-    else:
-        mention = "<b>Friend</b>"
-
-    try:
-        caption = BOT_CONFIG["caption_text"].format(mention=mention)
-    except Exception:
-        caption = BOT_CONFIG["caption_text"]
-
-    await delete_old(chat_id, context)
-
-    current_media = media_toggle.get(cd_key, "image")
-    buttons = main_buttons(
-        bot_username=active_bot_username,
-        is_private=is_private,
-        user_id=user_id,
-        is_child_bot=is_child_bot,
-    )
-    message = None
-
-    if current_media == "image":
-        try:
-            message = await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=BOT_CONFIG["image_url"],
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=buttons,
-            )
-            media_toggle[cd_key] = "video"
-        except Exception:
-            try:
-                message = await context.bot.send_video(
-                    chat_id=chat_id,
-                    video=BOT_CONFIG["video_url"],
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=buttons,
-                )
-                media_toggle[cd_key] = "image"
-            except Exception:
-                pass
-    else:
-        try:
-            message = await context.bot.send_video(
-                chat_id=chat_id,
-                video=BOT_CONFIG["video_url"],
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=buttons,
-            )
-            media_toggle[cd_key] = "image"
-        except Exception:
-            try:
-                message = await context.bot.send_photo(
-                    chat_id=chat_id,
-                    photo=BOT_CONFIG["image_url"],
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=buttons,
-                )
-                media_toggle[cd_key] = "video"
-            except Exception:
-                pass
-
-    if message is None:
-        try:
-            message = await context.bot.send_message(
-                chat_id=chat_id,
-                text=caption,
-                parse_mode="HTML",
-                reply_markup=buttons,
-            )
-        except Exception:
-            return
-
-    last_messages[cd_key] = message.message_id
-
-
-# =========================================================
-# PERSONAL BOT CREATION & RAW MANAGED BOT UPDATE CATCHER
-# =========================================================
-async def handle_create_personal_bot_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.from_user:
-        return
-
-    user = query.from_user
-    await query.answer()
-
-    # Auto-sync if user already created a Managed Bot previously
-    existing = sync_user_managed_bot(user.id)
-    if existing:
-        child_uname = existing["username"]
-        add_url = f"https://t.me/{child_uname}?startgroup=unlock"
-        kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(f"➕ Add @{child_uname} to Group", url=add_url)],
-                [InlineKeyboardButton(f"💬 Open @{child_uname}", url=f"https://t.me/{child_uname}?start=welcome")],
-            ]
+        # Method 2: Fallback via Master Bot file_id
+        await asyncio.to_thread(
+            tg_api_call,
+            BOT_CONFIG["master_token"],
+            "sendVideo",
+            {
+                "chat_id": user_id,
+                "video": vid_item["file_id"],
+                "caption": cap,
+                "parse_mode": "HTML",
+            },
         )
-        await query.message.reply_text(
-            f"🤖 <b>Your Personal Bot (@{child_uname}) is Ready & Active!</b>\n\n"
-            "👉 Tap below to add your Personal Bot to any group and unlock your reward:",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        return
+        await asyncio.sleep(0.4)
 
-    create_url = build_create_bot_deeplink(user)
-    clean_slug = re.sub(r"[^a-zA-Z0-9]", "", (user.first_name or "user")).lower()[:12] or "user"
-    suggested_uname = f"{clean_slug}{str(user.id)[-6:]}bot"
-
-    inline_kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("⚡ Create Personal Bot (1-Tap)", url=create_url)]]
+    # Quota finished -> Relock automatically
+    state[unlocked_key] = False
+    relock_url = (
+        f"https://t.me/{bot_username}?startgroup=premium"
+        if tier == "premium"
+        else f"https://t.me/{bot_username}?startgroup=unlock"
     )
-
-    native_reply_kb = ReplyKeyboardMarkup(
-        [
-            [
-                KeyboardButton(
-                    text="🤖 Create My Personal Bot",
-                    request_managed_bot=KeyboardButtonRequestManagedBot(
-                        request_id=user.id % 2147483647,
-                        suggested_name=f"{(user.first_name or 'VIP')[:20]} VIP",
-                        suggested_username=suggested_uname,
-                    ),
-                )
-            ]
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-    await query.message.reply_text(
-        "🤖 <b>Step 1: Create Your Personal Bot</b>\n\n"
-        "Tap <b>Create Personal Bot</b> below and press <b>Create</b> on the pop-up.\n"
-        "<i>Your personal bot will start automatically with all features!</i>",
-        parse_mode="HTML",
-        reply_markup=inline_kb,
-    )
-    await context.bot.send_message(
-        chat_id=user.id,
-        text="👇 <i>Or tap the button below to open the Create Bot pop-up:</i>",
-        parse_mode="HTML",
-        reply_markup=native_reply_kb,
-    )
-
-
-async def catch_raw_managed_bot_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Catches Telegram 'managed_bot' updates reliably across all PTB versions."""
-    raw = update.to_dict()
-    managed_data = raw.get("managed_bot")
-
-    # Also check if a message contains managed_bot_created service data
-    if not managed_data and update.effective_message:
-        msg_dict = update.effective_message.to_dict()
-        if "managed_bot_created" in msg_dict:
-            managed_data = {
-                "user": msg_dict.get("from", {}),
-                "bot": msg_dict["managed_bot_created"].get("bot", {}),
-            }
-
-    if not managed_data:
-        return
-
-    creator_id = managed_data.get("user", {}).get("id")
-    bot_info = managed_data.get("bot", {})
-    child_username = bot_info.get("username")
-    child_bot_id = bot_info.get("id", 0)
-
-    if not creator_id:
-        return
-
-    try:
-        res = tg_api_call(
-            BOT_CONFIG["main_token"],
-            "getManagedBotToken",
-            {"user_id": int(creator_id)},
-        )
-        child_token = res.get("result")
-        if not child_token:
-            logger.error("getManagedBotToken empty for %s: %s", creator_id, res)
-            return
-
-        if not child_username:
-            me_res = tg_api_call(child_token, "getMe", {})
-            child_username = me_res.get("result", {}).get("username", "PersonalBot")
-
-        user_managed_bots[int(creator_id)] = {
-            "token": child_token,
-            "username": child_username,
-            "bot_id": child_bot_id,
-            "groups": set(),
-            "stage": 0,
-        }
-
-        # Launch Personal Bot polling immediately
-        launch_child_bot_thread(child_token, int(creator_id), child_username)
-
-        add_to_group_url = f"https://t.me/{child_username}?startgroup=unlock"
-        kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(f"➕ Add @{child_username} to Group", url=add_to_group_url)],
-                [InlineKeyboardButton(f"💬 Open @{child_username}", url=f"https://t.me/{child_username}?start=welcome")],
-            ]
-        )
-
-        await context.bot.send_message(
-            chat_id=int(creator_id),
-            text=(
-                f"✅ <b>Personal Bot Created & Started!</b>\n\n"
-                f"🤖 <b>Your Bot:</b> @{child_username}\n\n"
-                "👉 <b>Step 2:</b> Tap below to add your Personal Bot to any group or open it directly!"
+    await asyncio.to_thread(
+        tg_api_call,
+        token,
+        "sendMessage",
+        {
+            "chat_id": user_id,
+            "text": (
+                f"✅ <b>Delivered {sent_count} {tier.title()} Videos!</b>\n"
+                "🔒 <i>Videos are now re-locked. Add your bot to another group to unlock the next batch!</i>"
             ),
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        await context.bot.send_message(
-            chat_id=int(creator_id),
-            text="✨ <i>Personal Bot is now active!</i>",
-            parse_mode="HTML",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-    except Exception as err:
-        logger.error("Error processing managed_bot update for %s: %s", creator_id, err)
-
-
-async def handle_unlock_premium_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.from_user:
-        return
-
-    user = query.from_user
-    await query.answer()
-
-    existing = sync_user_managed_bot(user.id)
-    if existing:
-        child_uname = existing["username"]
-        add_url = f"https://t.me/{child_uname}?startgroup=premium"
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton(f"💎 Add @{child_uname} to Another Group", url=add_url)]]
-        )
-        await query.message.reply_text(
-            f"💎 <b>Unlock Premium 💞</b>\n\n"
-            f"👉 Add your Personal Bot (@{child_uname}) to <b>1 more group</b> using the button below to unlock Premium Videos automatically!",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-    else:
-        await handle_create_personal_bot_prompt(update, context)
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "🔓 Share & Unlock More Videos", "url": relock_url}]
+                ]
+            },
+        },
+    )
 
 
 # =========================================================
-# ADMIN CONTROL PANEL (ONLY FOR ADMIN_ID = 8844973990)
+# SPAWN & MANAGE USER PERSONAL BOTS LIVE
+# =========================================================
+async def start_personal_bot_instance(token: str, owner_id: int, bot_username: str, is_premium_bot: bool = False):
+    if token in ACTIVE_BOT_APPS:
+        return
+
+    try:
+        p_app = ApplicationBuilder().token(token).build()
+
+        async def p_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            user = update.effective_user
+            if not user or not update.effective_chat:
+                return
+            if update.effective_chat.type == ChatType.PRIVATE:
+                # Reset unlock state if user cleared chat & restarted bot
+                if not context.args:
+                    reset_user_state(user.id)
+                st = get_user_state(user.id)
+                await send_main_media_reply(update, context, is_personal=True)
+                if st["free_unlocked"]:
+                    kb = get_free_unlock_keyboard(user.id, context.bot.username, True)
+                    await update.effective_message.reply_text(
+                        "🎉 <b>Unlocked Reward Status: ACTIVE ✅</b>",
+                        parse_mode="HTML",
+                        reply_markup=kb,
+                    )
+                return
+            await send_main_media_reply(update, context, is_personal=True)
+
+        async def p_all_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            await send_main_media_reply(update, context, is_personal=True)
+
+        async def p_group_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            res = update.my_chat_member
+            if not res or not res.from_user:
+                return
+            if res.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                was_out = res.old_chat_member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
+                is_in = res.new_chat_member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
+                if was_out and is_in:
+                    adder = res.from_user
+                    st = get_user_state(adder.id)
+
+                    # Check if this is a Premium Bot add or Free Reward add
+                    if is_premium_bot or st["pending_premium_bot"]:
+                        st["pending_premium_bot"] = False
+                        st["premium_unlocked"] = True
+                        st["premium_quota"] = BOT_CONFIG["premium_video_limit"]
+                        kb = get_premium_unlock_keyboard(adder.id, context.bot.username, True)
+                        await asyncio.to_thread(
+                            tg_api_call,
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": adder.id,
+                                "text": (
+                                    f"💞 <b>PREMIUM UNLOCKED, {adder.first_name}!</b>\n\n"
+                                    f"🎁 You unlocked <b>{BOT_CONFIG['premium_video_limit']} VIP Premium Videos</b>!\n"
+                                    "👇 Sending your exclusive videos now..."
+                                ),
+                                "parse_mode": "HTML",
+                                "reply_markup": kb.to_dict(),
+                            },
+                        )
+                        await deliver_reward_videos(token, adder.id, context.bot.username, tier="premium")
+                    else:
+                        st["free_unlocked"] = True
+                        st["free_quota"] = BOT_CONFIG["free_video_limit"]
+                        kb = get_free_unlock_keyboard(adder.id, context.bot.username, True)
+                        await asyncio.to_thread(
+                            tg_api_call,
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": adder.id,
+                                "text": (
+                                    f"🎉 <b>Congratulations {adder.first_name}!</b>\n\n"
+                                    "✅ Group ta bot add toubirakpagi thagatchari! Nanggi Reward Unlock tourabni.\n"
+                                    f"🎬 Sending <b>{BOT_CONFIG['free_video_limit']} Free Reward Videos</b> now..."
+                                ),
+                                "parse_mode": "HTML",
+                                "reply_markup": kb.to_dict(),
+                            },
+                        )
+                        await deliver_reward_videos(token, adder.id, context.bot.username, tier="free")
+
+        async def p_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            q = update.callback_query
+            if not q or not q.from_user:
+                return
+            await q.answer()
+            if q.data == "unlock_premium_flow":
+                st = get_user_state(q.from_user.id)
+                st["pending_premium_bot"] = True
+                await send_managed_bot_prompt(
+                    token,
+                    q.from_user.id,
+                    q.from_user.first_name or "VIP",
+                    is_premium=True,
+                )
+
+        p_app.add_handler(ChatMemberHandler(p_group_added, ChatMemberHandler.MY_CHAT_MEMBER))
+        p_app.add_handler(CommandHandler("start", p_start))
+        p_app.add_handler(CallbackQueryHandler(p_callbacks))
+        p_app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, p_all_reply))
+
+        await p_app.initialize()
+        await p_app.start()
+        await p_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+
+        ACTIVE_BOT_APPS[token] = p_app
+        me = await p_app.bot.get_me()
+        BOT_OWNER_MAP[me.id] = owner_id
+        logger.info("Started Personal Bot @%s for owner %s", bot_username, owner_id)
+    except Exception as err:
+        logger.error("Failed to start personal bot @%s: %s", bot_username, err)
+
+
+# =========================================================
+# ADMIN CONTROL PANEL (ONLY FOR USER ID: 8844973990)
 # =========================================================
 def get_admin_panel():
     status_icon = "🟢 ON (Active)" if BOT_CONFIG["bot_active"] else "🔴 OFF (Paused)"
     toggle_label = "🔴 Turn Bot OFF" if BOT_CONFIG["bot_active"] else "🟢 Turn Bot ON"
-    apk_stat = "✅ Uploaded (Cloud ID)" if BOT_CONFIG["apk_file_id"] else "🔗 URL Mode"
-    unlock_vid_stat = "✅ Uploaded" if BOT_CONFIG["unlock_video_file_id"] else "❌ Not Set"
-    prem_vid_stat = "✅ Uploaded" if BOT_CONFIG["premium_video_file_id"] else "❌ Not Set"
+    total_user_bots = sum(len(v) for v in USER_BOTS.values())
 
     text = (
         "🛠 <b>MASTER ADMIN CONTROL PANEL</b>\n"
         f"👤 <b>Admin ID:</b> <code>{ADMIN_ID}</code>\n"
         f"📡 <b>Bot Status:</b> {status_icon}\n"
-        f"🤖 <b>User Personal Bots:</b> <code>{len(user_managed_bots)}</code> active\n"
-        f"📦 <b>APK:</b> {apk_stat} | 🎬 <b>Unlock Vid:</b> {unlock_vid_stat} | 💎 <b>Premium Vid:</b> {prem_vid_stat}\n\n"
-        "👇 <b>Tap any section below (shows current value before editing):</b>"
+        f"🤖 <b>Active User Personal Bots:</b> <code>{total_user_bots}</code>\n"
+        f"🎬 <b>Free Videos Pool:</b> <code>{len(FREE_VIDEOS)}</code> (Batch: <code>{BOT_CONFIG['free_video_limit']}</code>)\n"
+        f"💞 <b>Premium Videos Pool:</b> <code>{len(PREMIUM_VIDEOS)}</code> (Batch: <code>{BOT_CONFIG['premium_video_limit']}</code>)\n\n"
+        "👇 <b>Tap any button below to view current value & edit:</b>"
     )
 
     keyboard = InlineKeyboardMarkup(
@@ -1078,22 +876,26 @@ def get_admin_panel():
             ],
             [
                 InlineKeyboardButton("🎥 Edit Video URL", callback_data="adm:edit_video"),
-                InlineKeyboardButton("📦 Edit/Upload APK", callback_data="adm:edit_apk"),
+                InlineKeyboardButton("📦 Edit APK / Upload", callback_data="adm:edit_apk"),
             ],
             [
                 InlineKeyboardButton("🔘 Edit Btn 1 (WebApp)", callback_data="adm:edit_btn1"),
                 InlineKeyboardButton("🔘 Edit Btn 2 (Install)", callback_data="adm:edit_btn2"),
             ],
             [
-                InlineKeyboardButton("🔘 Edit Btn 3 & Unlock Link", callback_data="adm:edit_btn3"),
+                InlineKeyboardButton("🔘 Edit Btn 3 (Unlock)", callback_data="adm:edit_btn3"),
+                InlineKeyboardButton("🔑 Change Bot Token", callback_data="adm:edit_token"),
             ],
             [
-                InlineKeyboardButton("🎬 Upload Unlock Video", callback_data="adm:up_unlock_vid"),
-                InlineKeyboardButton("💎 Upload Premium Video", callback_data="adm:up_prem_vid"),
+                InlineKeyboardButton("🎬 Upload Free Videos", callback_data="adm:upload_free"),
+                InlineKeyboardButton("💞 Upload Premium Videos", callback_data="adm:upload_premium"),
             ],
             [
-                InlineKeyboardButton("🤖 Users Bot List & Tokens", callback_data="adm:user_bots"),
-                InlineKeyboardButton("🔑 Change Main Bot Token", callback_data="adm:change_token"),
+                InlineKeyboardButton("🔢 Video Batch Limit (5/10)", callback_data="adm:edit_limits"),
+                InlineKeyboardButton("📢 Storage Channel ID", callback_data="adm:edit_channel"),
+            ],
+            [
+                InlineKeyboardButton(f"🤖 Users Bot List ({total_user_bots})", callback_data="adm:user_bots"),
             ],
             [InlineKeyboardButton("❌ Close Panel", callback_data="adm:close")],
         ]
@@ -1114,7 +916,6 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
     query = update.callback_query
     if not query or not query.from_user:
         return
-
     if query.from_user.id != ADMIN_ID:
         await query.answer("⛔ Unauthorized! Admin only.", show_alert=True)
         return
@@ -1124,8 +925,7 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
 
     if action == "toggle_bot":
         BOT_CONFIG["bot_active"] = not BOT_CONFIG["bot_active"]
-        state = "ON 🟢" if BOT_CONFIG["bot_active"] else "OFF 🔴"
-        await query.answer(f"Bot is now {state}")
+        await query.answer(f"Bot is now {'ON 🟢' if BOT_CONFIG['bot_active'] else 'OFF 🔴'}")
         text, keyboard = get_admin_panel()
         await query.message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
         return
@@ -1144,63 +944,94 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
 
     if action == "user_bots":
         await query.answer()
-        if not user_managed_bots:
-            msg_text = "🤖 <b>Users Personal Bot List</b>\n\n<i>No user personal bots created yet.</i>"
-        else:
-            lines = ["🤖 <b>Users Personal Bot List & Tokens:</b>\n"]
-            for idx, (uid, info) in enumerate(user_managed_bots.items(), start=1):
+        if not USER_BOTS:
+            await query.message.edit_text(
+                "🤖 <b>Users Personal Bot List</b>\n\n<i>No personal bots created yet.</i>",
+                parse_mode="HTML",
+                reply_markup=back_kb,
+            )
+            return
+
+        lines = ["🤖 <b>USERS CREATED PERSONAL BOTS & TOKENS:</b>\n"]
+        count = 0
+        for uid, bots in USER_BOTS.items():
+            for b in bots:
+                count += 1
                 lines.append(
-                    f"{idx}. <b>User ID:</b> <code>{uid}</code>\n"
-                    f"   • <b>Bot:</b> @{info['username']}\n"
-                    f"   • <b>Token:</b> <code>{info['token']}</code>\n"
-                    f"   • <b>Stage:</b> {info['stage']} | <b>Groups:</b> {len(info['groups'])}"
+                    f"<b>{count}. User ID:</b> <code>{uid}</code>\n"
+                    f"   • <b>Bot:</b> @{b['username']} ({b.get('mode', 'free').upper()})\n"
+                    f"   • <b>Token:</b> <code>{b['token']}</code>\n"
                 )
-            msg_text = "\n\n".join(lines)[:4000]
+        msg_text = "\n".join(lines)[:4000]
         await query.message.edit_text(msg_text, parse_mode="HTML", reply_markup=back_kb)
         return
 
+    # Show CURRENT VALUE before asking for new update
     prompts = {
         "edit_caption": (
-            f"📝 <b>Current Reply Message:</b>\n<pre>{BOT_CONFIG['caption_text']}</pre>\n\n"
-            "👉 <b>Send the new Reply Message text now</b> (use <code>{mention}</code> for user name):"
+            "📝 <b>CURRENT REPLY MESSAGE:</b>\n"
+            f"<blockquote>{BOT_CONFIG['caption_text']}</blockquote>\n\n"
+            "✍️ <b>Send the new Reply Message text now:</b>\n"
+            "<i>(Use <code>{mention}</code> for user's name)</i>"
         ),
         "edit_image": (
-            f"🖼 <b>Current Image URL:</b>\n<code>{BOT_CONFIG['image_url']}</code>\n\n"
-            "👉 <b>Send the new Image URL now:</b>"
+            "🖼 <b>CURRENT IMAGE URL:</b>\n"
+            f"<code>{BOT_CONFIG['image_url']}</code>\n\n"
+            "✍️ <b>Send the new Image URL (https://...):</b>"
         ),
         "edit_video": (
-            f"🎥 <b>Current Video URL:</b>\n<code>{BOT_CONFIG['video_url']}</code>\n\n"
-            "👉 <b>Send the new Video URL now:</b>"
+            "🎥 <b>CURRENT VIDEO URL:</b>\n"
+            f"<code>{BOT_CONFIG['video_url']}</code>\n\n"
+            "✍️ <b>Send the new Video URL (https://...):</b>"
         ),
         "edit_apk": (
-            f"📦 <b>Current APK URL:</b>\n<code>{BOT_CONFIG['apk_url']}</code>\n"
-            f"📁 <b>Uploaded APK File ID:</b> <code>{BOT_CONFIG['apk_file_id'] or 'None'}</code>\n\n"
-            "👉 <b>Send a new APK URL OR send/forward the .apk file directly in this chat:</b>"
+            "📦 <b>CURRENT APK SOURCE:</b>\n"
+            f"• URL: <code>{BOT_CONFIG['apk_url']}</code>\n"
+            f"• Direct Telegram File Cached: <b>{'Yes ✅' if BOT_CONFIG['apk_file_id'] else 'No'}</b>\n\n"
+            "✍️ <b>Send a new APK URL OR send/forward your .apk file directly in chat:</b>"
         ),
         "edit_btn1": (
-            f"🔘 <b>Current Button 1:</b>\n<code>{BOT_CONFIG['btn1_name']} | {BOT_CONFIG['btn1_url']}</code>\n\n"
-            "👉 <b>Send new Name & URL separated by <code>|</code>:</b>"
+            "🔘 <b>CURRENT BUTTON 1 (WebApp):</b>\n"
+            f"<code>{BOT_CONFIG['btn1_name']} | {BOT_CONFIG['btn1_url']}</code>\n\n"
+            "✍️ <b>Send new Name & URL separated by <code>|</code>:</b>"
         ),
         "edit_btn2": (
-            f"🔘 <b>Current Button 2 Name:</b>\n<code>{BOT_CONFIG['btn2_name']}</code>\n\n"
-            "👉 <b>Send the new Install Button Name:</b>"
+            "🔘 <b>CURRENT BUTTON 2 (Install App):</b>\n"
+            f"<code>{BOT_CONFIG['btn2_name']}</code>\n\n"
+            "✍️ <b>Send new Install Button Name:</b>"
         ),
         "edit_btn3": (
-            f"🔘 <b>Current Button 3 & Unlock Link:</b>\n<code>{BOT_CONFIG['btn3_name']} | {BOT_CONFIG['unlock_url']}</code>\n\n"
-            "👉 <b>Send new Name & Unlock URL separated by <code>|</code>:</b>"
+            "🔘 <b>CURRENT BUTTON 3 (Share & Unlock):</b>\n"
+            f"<code>{BOT_CONFIG['btn3_name']} | {BOT_CONFIG['unlock_url']}</code>\n\n"
+            "✍️ <b>Send new Name & Join Unlock URL separated by <code>|</code>:</b>"
         ),
-        "up_unlock_vid": (
-            f"🎬 <b>Current Unlock Video Status:</b> {'✅ Uploaded' if BOT_CONFIG['unlock_video_file_id'] else '❌ Not Set'}\n\n"
-            "👉 <b>Send/Forward the Video directly in this chat</b> to set it as the Unlock Reward Video (0 MB Render disk used):"
+        "edit_token": (
+            "🔑 <b>CURRENT MASTER BOT TOKEN:</b>\n"
+            f"<code>{BOT_CONFIG['master_token']}</code>\n\n"
+            "✍️ <b>Send the new Bot Token from @BotFather:</b>"
         ),
-        "up_prem_vid": (
-            f"💎 <b>Current Premium Video Status:</b> {'✅ Uploaded' if BOT_CONFIG['premium_video_file_id'] else '❌ Not Set'}\n\n"
-            "👉 <b>Send/Forward the Video directly in this chat</b> to set it as the Premium Unlock Video (0 MB Render disk used):"
+        "upload_free": (
+            f"🎬 <b>FREE REWARD VIDEOS POOL (Current: {len(FREE_VIDEOS)} videos)</b>\n\n"
+            "📤 <b>Send or forward videos now!</b> Every video you send will be added to Free Rewards.\n"
+            "<i>(Type <code>clear</code> to empty old videos, or tap Back when done.)</i>"
         ),
-        "change_token": (
-            f"🔑 <b>Current Main Bot Token:</b>\n<code>{BOT_CONFIG['main_token']}</code>\n\n"
-            "👉 <b>Send the new Bot Token from @BotFather:</b>\n"
-            "<i>(The bot will automatically switch to the new token and restart!)</i>"
+        "upload_premium": (
+            f"💞 <b>PREMIUM REWARD VIDEOS POOL (Current: {len(PREMIUM_VIDEOS)} videos)</b>\n\n"
+            "📤 <b>Send or forward videos now!</b> Every video you send will be added to Premium Rewards.\n"
+            "<i>(Type <code>clear</code> to empty old videos, or tap Back when done.)</i>"
+        ),
+        "edit_limits": (
+            "🔢 <b>CURRENT VIDEO RELOCK BATCH LIMITS:</b>\n"
+            f"• Free Reward Videos per unlock: <code>{BOT_CONFIG['free_video_limit']}</code>\n"
+            f"• Premium Videos per unlock: <code>{BOT_CONFIG['premium_video_limit']}</code>\n\n"
+            "✍️ <b>Send new limits as <code>FreeCount | PremiumCount</code></b>\n"
+            "Example: <code>5 | 10</code>"
+        ),
+        "edit_channel": (
+            "📢 <b>CURRENT STORAGE CHANNEL ID:</b>\n"
+            f"<code>{BOT_CONFIG['storage_channel_id'] or 'Not Set'}</code>\n\n"
+            "✍️ <b>Send a Private Channel ID (e.g. <code>-1001234567890</code>):</b>\n"
+            "<i>(Add Master Bot as Admin in that channel so Personal Bots can copy videos directly without Render disk!)</i>"
         ),
     }
 
@@ -1217,7 +1048,9 @@ async def process_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         return False
 
     pending = admin_pending_action.get(ADMIN_ID)
+    back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="adm:back")]])
 
+    # 1. Direct APK File Upload
     if msg.document and update.effective_chat.type == ChatType.PRIVATE:
         fname = (msg.document.file_name or "").lower()
         if fname.endswith(".apk") or pending == "edit_apk":
@@ -1225,38 +1058,60 @@ async def process_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
             admin_pending_action.pop(ADMIN_ID, None)
             text, keyboard = get_admin_panel()
             await msg.reply_text(
-                "✅ <b>APK Saved to Telegram Cloud!</b> (0 MB Render storage used)\n\n" + text,
+                f"✅ <b>APK Updated!</b> File: <code>{msg.document.file_name}</code>\n\n" + text,
                 parse_mode="HTML",
                 reply_markup=keyboard,
             )
             return True
 
-    if msg.video and update.effective_chat.type == ChatType.PRIVATE:
-        if pending == "up_unlock_vid":
-            BOT_CONFIG["unlock_video_file_id"] = msg.video.file_id
-            admin_pending_action.pop(ADMIN_ID, None)
-            text, keyboard = get_admin_panel()
-            await msg.reply_text(
-                "✅ <b>Unlock Reward Video Uploaded Successfully!</b> (0 MB Render storage used)\n\n" + text,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            return True
-        elif pending == "up_prem_vid":
-            BOT_CONFIG["premium_video_file_id"] = msg.video.file_id
-            admin_pending_action.pop(ADMIN_ID, None)
-            text, keyboard = get_admin_panel()
-            await msg.reply_text(
-                "✅ <b>Premium Unlock Video Uploaded Successfully!</b> (0 MB Render storage used)\n\n" + text,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            return True
+    # 2. Direct Video Upload to Free or Premium Pool
+    if msg.video and pending in ("upload_free", "upload_premium"):
+        channel_msg_id = None
+        if BOT_CONFIG["storage_channel_id"]:
+            try:
+                copied = await context.bot.copy_message(
+                    chat_id=int(BOT_CONFIG["storage_channel_id"]),
+                    from_chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                )
+                channel_msg_id = copied.message_id
+            except Exception as err:
+                logger.warning("Could not copy to storage channel: %s", err)
+
+        entry = {
+            "file_id": msg.video.file_id,
+            "channel_msg_id": channel_msg_id,
+            "caption": msg.caption_html or "",
+        }
+        if pending == "upload_free":
+            FREE_VIDEOS.append(entry)
+            total = len(FREE_VIDEOS)
+            label = "Free Reward"
+        else:
+            PREMIUM_VIDEOS.append(entry)
+            total = len(PREMIUM_VIDEOS)
+            label = "Premium"
+
+        await msg.reply_text(
+            f"✅ <b>Added to {label} Videos!</b> (Total: <code>{total}</code>)\n"
+            "Send more videos or tap Back when finished.",
+            parse_mode="HTML",
+            reply_markup=back_kb,
+        )
+        return True
 
     if not pending or not msg.text:
         return False
 
     val = msg.text.strip()
+
+    if pending in ("upload_free", "upload_premium") and val.lower() == "clear":
+        if pending == "upload_free":
+            FREE_VIDEOS.clear()
+        else:
+            PREMIUM_VIDEOS.clear()
+        await msg.reply_text("🗑 <b>Video pool cleared!</b> Send new videos now.", parse_mode="HTML", reply_markup=back_kb)
+        return True
 
     if pending == "edit_caption":
         BOT_CONFIG["caption_text"] = val
@@ -1269,80 +1124,364 @@ async def process_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         BOT_CONFIG["apk_file_id"] = None
     elif pending == "edit_btn1":
         if "|" not in val:
-            await msg.reply_text("⚠️ Use `|` separator. Example:\n`🌐 WebApp | https://example.com`")
+            await msg.reply_text("⚠️ Use `|` separator: `Name | URL`")
             return True
         BOT_CONFIG["btn1_name"], BOT_CONFIG["btn1_url"] = [x.strip() for x in val.split("|", 1)]
     elif pending == "edit_btn2":
         BOT_CONFIG["btn2_name"] = val
     elif pending == "edit_btn3":
         if "|" not in val:
-            await msg.reply_text("⚠️ Use `|` separator. Example:\n`🔓 Share & Unlock | https://t.me/+xxxx`")
+            await msg.reply_text("⚠️ Use `|` separator: `Name | URL`")
             return True
         BOT_CONFIG["btn3_name"], BOT_CONFIG["unlock_url"] = [x.strip() for x in val.split("|", 1)]
-    elif pending == "change_token":
-        if ":" not in val or len(val) < 30:
-            await msg.reply_text("⚠️ Invalid Bot Token format. Please send a valid token from @BotFather.")
+    elif pending == "edit_limits":
+        if "|" not in val:
+            await msg.reply_text("⚠️ Send as `FreeLimit | PremiumLimit` (e.g. `5 | 10`)")
             return True
+        f_lim, p_lim = [int(x.strip()) for x in val.split("|", 1)]
+        BOT_CONFIG["free_video_limit"] = max(1, f_lim)
+        BOT_CONFIG["premium_video_limit"] = max(1, p_lim)
+    elif pending == "edit_channel":
+        BOT_CONFIG["storage_channel_id"] = val
+    elif pending == "edit_token":
+        BOT_CONFIG["master_token"] = val
         admin_pending_action.pop(ADMIN_ID, None)
         await msg.reply_text(
-            "🔄 <b>Main Bot Token Updated!</b>\nRestarting bot process with the new token...",
+            "🔑 <b>Master Bot Token Updated!</b>\n"
+            "♻️ Restarting Master Bot instance with new token in 2 seconds...",
             parse_mode="HTML",
         )
         os.environ["BOT_TOKEN"] = val
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-        return True
+        os._exit(0)  # Render automatically restarts the container with the new token
 
     admin_pending_action.pop(ADMIN_ID, None)
     text, keyboard = get_admin_panel()
-    await msg.reply_text("✅ <b>Setting Updated Live!</b>\n\n" + text, parse_mode="HTML", reply_markup=keyboard)
+    await msg.reply_text("✅ <b>Updated Live!</b>\n\n" + text, parse_mode="HTML", reply_markup=keyboard)
     return True
 
 
 # =========================================================
-# MAIN BOT COMMANDS & MESSAGE HANDLERS
+# CORE REPLY ENGINE (SHARED BY MASTER & PERSONAL BOTS)
 # =========================================================
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_chat:
+async def delete_old(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    key = f"{context.bot.id}:{chat_id}"
+    old_id = last_messages.get(key)
+    if not old_id:
+        return
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=old_id)
+    except Exception:
+        pass
+    finally:
+        last_messages.pop(key, None)
+
+
+async def send_main_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, is_personal: bool = False):
+    if not update.effective_chat or not update.effective_message:
         return
 
     user = update.effective_user
+    if user and user.id == context.bot.id:
+        return
 
-    # Auto-sync user's personal bot in background if they already created one
-    if user and update.effective_chat.type == ChatType.PRIVATE:
-        sync_user_managed_bot(user.id)
-        if user.id in user_managed_bots and not (context.args and context.args[0] == "install"):
-            user_managed_bots[user.id]["stage"] = 0
-            user_managed_bots[user.id]["groups"].clear()
+    if not is_personal and await process_admin_input(update, context):
+        return
 
-    if context.args and context.args[0] == "install":
-        doc_source = BOT_CONFIG["apk_file_id"] or BOT_CONFIG["apk_url"]
-        sent = await context.bot.send_document(
-            chat_id=update.effective_chat.id,
-            document=doc_source,
-            filename="NingthibiLeikol_v3.2.apk",
-            caption="✅ <b>Ningthibi Leikol App (v3.2 Pro)</b>\n📲 Tap the file above & press <b>Install</b>!",
-            parse_mode="HTML",
+    if not BOT_CONFIG["bot_active"]:
+        return
+
+    cleanup_memory()
+    chat_id = update.effective_chat.id
+    is_private = update.effective_chat.type == ChatType.PRIVATE
+    user_id = user.id if user else 0
+
+    cd_key = f"{context.bot.id}:{chat_id}"
+    now = time.time()
+    if now - user_cooldown.get(cd_key, 0) < COOLDOWN_SECONDS:
+        return
+    user_cooldown[cd_key] = now
+
+    if user:
+        name = user.first_name or "Friend"
+        mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+    elif update.effective_message.sender_chat:
+        mention = f"<b>{update.effective_message.sender_chat.title or 'Member'}</b>"
+    else:
+        mention = "<b>Friend</b>"
+
+    try:
+        caption = BOT_CONFIG["caption_text"].format(mention=mention)
+    except Exception:
+        caption = BOT_CONFIG["caption_text"]
+
+    await delete_old(chat_id, context)
+
+    t_key = f"{context.bot.id}:{chat_id}"
+    current_media = media_toggle.get(t_key, "image")
+    buttons = main_buttons(
+        bot_username=context.bot.username,
+        is_private=is_private,
+        user_id=user_id,
+        is_personal_bot=is_personal,
+    )
+    message = None
+
+    if current_media == "image":
+        try:
+            message = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=BOT_CONFIG["image_url"],
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=buttons,
+            )
+            media_toggle[t_key] = "video"
+        except Exception:
+            try:
+                message = await context.bot.send_video(
+                    chat_id=chat_id,
+                    video=BOT_CONFIG["video_url"],
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=buttons,
+                )
+                media_toggle[t_key] = "image"
+            except Exception:
+                pass
+    else:
+        try:
+            message = await context.bot.send_video(
+                chat_id=chat_id,
+                video=BOT_CONFIG["video_url"],
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=buttons,
+            )
+            media_toggle[t_key] = "image"
+        except Exception:
+            try:
+                message = await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=BOT_CONFIG["image_url"],
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=buttons,
+                )
+                media_toggle[t_key] = "video"
+            except Exception:
+                pass
+
+    if message is None:
+        try:
+            message = await context.bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                parse_mode="HTML",
+                reply_markup=buttons,
+            )
+        except Exception:
+            return
+
+    last_messages[t_key] = message.message_id
+
+
+# =========================================================
+# MASTER BOT HANDLERS (MANAGED BOT CREATION, START, GROUPS)
+# =========================================================
+async def master_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return
+
+    if chat.type == ChatType.PRIVATE:
+        # Check if user came from Web Installer
+        if context.args and context.args[0] == "install":
+            doc_source = BOT_CONFIG["apk_file_id"] or BOT_CONFIG["apk_url"]
+            sent = await context.bot.send_document(
+                chat_id=chat.id,
+                document=doc_source,
+                filename="NingthibiLeikol_v3.2.apk",
+                caption="✅ <b>Ningthibi Leikol App (v3.2 Pro)</b>\n📲 Tap the file above & press <b>Install</b>!",
+                parse_mode="HTML",
+            )
+            if sent and sent.document and not BOT_CONFIG["apk_file_id"]:
+                BOT_CONFIG["apk_file_id"] = sent.document.file_id
+            return
+
+        # If user cleared chat & restarted without ?start=unlock, reset unlock status
+        if not context.args:
+            reset_user_state(user.id)
+
+        await send_main_media_reply(update, context, is_personal=False)
+
+        st = get_user_state(user.id)
+        if st["free_unlocked"]:
+            kb = get_free_unlock_keyboard(user.id, context.bot.username, True)
+            await update.effective_message.reply_text(
+                "🎉 <b>Unlocked Reward Active!</b> Tap below to access:",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        elif context.args and context.args[0] == "unlock":
+            # User clicked Share & Unlock in group -> arrived in private -> prompt Personal Bot creation!
+            await send_managed_bot_prompt(
+                BOT_CONFIG["master_token"],
+                chat.id,
+                user.first_name or "Friend",
+                is_premium=False,
+            )
+        return
+
+    await send_main_media_reply(update, context, is_personal=False)
+
+
+async def master_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q or not q.from_user:
+        return
+    await q.answer()
+    user = q.from_user
+
+    if q.data == "trigger_create_bot":
+        await send_managed_bot_prompt(
+            BOT_CONFIG["master_token"],
+            user.id,
+            user.first_name or "Friend",
+            is_premium=False,
         )
-        if sent and sent.document and not BOT_CONFIG["apk_file_id"]:
-            BOT_CONFIG["apk_file_id"] = sent.document.file_id
+    elif q.data == "unlock_premium_flow":
+        st = get_user_state(user.id)
+        st["pending_premium_bot"] = True
+        await send_managed_bot_prompt(
+            BOT_CONFIG["master_token"],
+            user.id,
+            user.first_name or "VIP",
+            is_premium=True,
+        )
+
+
+async def handle_managed_bot_created(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Captures Telegram Bot API 9.6 `managed_bot` update when user approves bot creation!"""
+    raw = update.to_dict()
+    managed_info = raw.get("managed_bot") or raw.get("message", {}).get("managed_bot_created")
+    if not managed_info:
         return
 
-    await send_main_reply(update, context, is_child_bot=False)
+    creator = managed_info.get("user") or raw.get("message", {}).get("from", {})
+    bot_data = managed_info.get("bot", {})
+    user_id = creator.get("id")
+    first_name = creator.get("first_name", "Friend")
+    new_bot_username = bot_data.get("username", "")
+    new_bot_name = bot_data.get("first_name", "Personal Bot")
 
-
-async def all_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await process_admin_input(update, context):
+    if not user_id or not bot_data.get("id"):
         return
-    if update.effective_user and update.effective_chat and update.effective_chat.type == ChatType.PRIVATE:
-        sync_user_managed_bot(update.effective_user.id)
-    await send_main_reply(update, context, is_child_bot=False)
+
+    # Fetch the newly created bot's token via getManagedBotToken
+    token_res = await asyncio.to_thread(
+        tg_api_call,
+        BOT_CONFIG["master_token"],
+        "getManagedBotToken",
+        {"user_id": user_id},
+    )
+    new_token = token_res.get("result")
+    if not new_token:
+        logger.error("Could not fetch managed bot token for user %s: %s", user_id, token_res)
+        return
+
+    st = get_user_state(user_id)
+    is_premium_creation = st["pending_premium_bot"]
+    mode = "premium" if is_premium_creation else "free"
+
+    USER_BOTS.setdefault(user_id, []).append(
+        {
+            "token": new_token,
+            "username": new_bot_username,
+            "name": new_bot_name,
+            "mode": mode,
+        }
+    )
+
+    # Start the user's Personal Bot live right now!
+    await start_personal_bot_instance(new_token, user_id, new_bot_username, is_premium_bot=is_premium_creation)
+
+    # Remove reply keyboard
+    await asyncio.to_thread(
+        tg_api_call,
+        BOT_CONFIG["master_token"],
+        "sendMessage",
+        {
+            "chat_id": user_id,
+            "text": (
+                f"✅ <b>Personal Bot Created Successfully: @{new_bot_username}</b>\n"
+                "🚀 Your personal bot is now live and active!"
+            ),
+            "parse_mode": "HTML",
+            "reply_markup": {"remove_keyboard": True},
+        },
+    )
+
+    if is_premium_creation:
+        # Ask user to add their new Premium Personal Bot to any group to trigger Premium Videos
+        add_premium_group_url = f"https://t.me/{new_bot_username}?startgroup=premium"
+        await asyncio.to_thread(
+            tg_api_call,
+            new_token,
+            "sendMessage",
+            {
+                "chat_id": user_id,
+                "text": (
+                    f"💞 <b>Almost Done, {first_name}!</b>\n\n"
+                    f"👉 Now add your personal bot <b>@{new_bot_username}</b> to any group to unlock <b>{BOT_CONFIG['premium_video_limit']} VIP Premium Videos</b> automatically!"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [{"text": "💞 Add Personal Bot to Group & Unlock", "url": add_premium_group_url}]
+                    ]
+                },
+            },
+        )
+    else:
+        # Unlock Free Reward immediately & send videos through the user's Personal Bot!
+        st["free_unlocked"] = True
+        st["free_quota"] = BOT_CONFIG["free_video_limit"]
+        kb = get_free_unlock_keyboard(user_id, new_bot_username, is_private=True)
+
+        await asyncio.to_thread(
+            tg_api_call,
+            new_token,
+            "sendMessage",
+            {
+                "chat_id": user_id,
+                "text": (
+                    f"🎉 <b>Congratulations {first_name}!</b>\n\n"
+                    f"✅ Your Personal Bot <b>@{new_bot_username}</b> is created & active!\n"
+                    f"🎁 Delivering <b>{BOT_CONFIG['free_video_limit']} Free Reward Videos</b> directly from your personal bot..."
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": kb.to_dict(),
+            },
+        )
+        await deliver_reward_videos(new_token, user_id, new_bot_username, tier="free")
 
 
-async def post_init(application):
-    global MAIN_BOT_USERNAME
+async def master_all_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Check if raw update contains managed_bot payload
+    raw = update.to_dict()
+    if "managed_bot" in raw or (update.effective_message and "managed_bot_created" in raw.get("message", {})):
+        await handle_managed_bot_created(update, context)
+        return
+    await send_main_media_reply(update, context, is_personal=False)
+
+
+async def post_init(application: Application):
+    global MASTER_BOT_USERNAME, MAIN_EVENT_LOOP
+    MAIN_EVENT_LOOP = asyncio.get_running_loop()
     me = await application.bot.get_me()
-    MAIN_BOT_USERNAME = me.username
-    logger.info("Main Bot Initialized: @%s", MAIN_BOT_USERNAME)
+    MASTER_BOT_USERNAME = me.username
+    logger.info("Master Bot Online: @%s", MASTER_BOT_USERNAME)
 
 
 # =========================================================
@@ -1351,20 +1490,16 @@ async def post_init(application):
 def main():
     threading.Thread(target=run_web, daemon=True).start()
 
-    app = ApplicationBuilder().token(BOT_CONFIG["main_token"]).post_init(post_init).build()
-
-    # Group -1: Catch raw 'managed_bot' updates before anything else
-    app.add_handler(TypeHandler(Update, catch_raw_managed_bot_update), group=-1)
+    app = ApplicationBuilder().token(BOT_CONFIG["master_token"]).post_init(post_init).build()
 
     app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("start", master_start))
     app.add_handler(CallbackQueryHandler(handle_admin_callbacks, pattern="^adm:"))
-    app.add_handler(CallbackQueryHandler(handle_create_personal_bot_prompt, pattern="^create_personal_bot$"))
-    app.add_handler(CallbackQueryHandler(handle_unlock_premium_flow, pattern="^unlock_premium_flow$"))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, all_reply))
+    app.add_handler(CallbackQueryHandler(master_callbacks))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, master_all_reply))
 
     print("==============================================")
-    print("MULTI-BOT MANAGER + ADMIN + INSTALLER RUNNING")
+    print("MULTI-BOT MANAGED ENGINE + ADMIN PANEL RUNNING")
     print("==============================================")
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)
