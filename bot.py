@@ -15,8 +15,8 @@ from flask import Flask, jsonify, render_template_string, request
 MASTER_TOKEN = os.environ.get("BOT_TOKEN", "9139653672:AAE8LJZhzQ-G-LfD6BGe3HM9Ae1ubJRImEA")
 ADMIN_ID = 8844973990
 RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+DB_FILE = "/tmp/multibot_state.json"
 
-# Explicit allowed_updates including Bot API 9.6 "managed_bot"
 ALL_ALLOWED_UPDATES = [
     "message",
     "edited_message",
@@ -54,19 +54,17 @@ BOT_CONFIG = {
 }
 
 # =========================================================
-# IN-MEMORY DATABASE (ZERO DISK STORAGE USED)
+# IN-MEMORY + LIGHTWEIGHT STATE PERSISTENCE
 # =========================================================
 MAX_CACHE_SIZE = 5000
 
 FREE_VIDEOS = []
 PREMIUM_VIDEOS = []
-
-# {user_id: [{"token": str, "username": str, "name": str, "mode": "free"|"premium"}]}
-USER_BOTS = {}
+USER_BOTS = {}       # {str(user_id): [{"token": str, "username": str, "name": str, "mode": str}]}
+USER_STATES = {}     # {str(user_id): {...}}
 RUNNING_TOKENS = set()
 PROCESSED_BOT_IDS = set()
 
-USER_STATES = {}
 last_messages = {}
 media_toggle = {}
 user_cooldown = {}
@@ -74,14 +72,46 @@ admin_pending_action = {}
 MASTER_BOT_USERNAME = ""
 COOLDOWN_SECONDS = 1
 
-# =========================================================
-# LOGGING (CONSOLE ONLY - ZERO RENDER DISK USED)
-# =========================================================
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger("MultiBotEngine")
+
+
+def save_db():
+    try:
+        data = {
+            "config": BOT_CONFIG,
+            "free_videos": FREE_VIDEOS,
+            "premium_videos": PREMIUM_VIDEOS,
+            "user_bots": USER_BOTS,
+            "user_states": USER_STATES,
+        }
+        with open(DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        logger.debug("DB save skipped: %s", e)
+
+
+def load_db():
+    global FREE_VIDEOS, PREMIUM_VIDEOS, USER_BOTS, USER_STATES
+    if not os.path.exists(DB_FILE):
+        return
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if "config" in data:
+            saved_cfg = data["config"]
+            saved_cfg["master_token"] = MASTER_TOKEN
+            BOT_CONFIG.update(saved_cfg)
+        FREE_VIDEOS = data.get("free_videos", [])
+        PREMIUM_VIDEOS = data.get("premium_videos", [])
+        USER_BOTS = data.get("user_bots", {})
+        USER_STATES = data.get("user_states", {})
+        logger.info("Restored state: %d user bots loaded.", sum(len(v) for v in USER_BOTS.values()))
+    except Exception as e:
+        logger.debug("DB load skipped: %s", e)
 
 
 def cleanup_memory():
@@ -91,8 +121,9 @@ def cleanup_memory():
 
 
 def get_user_state(user_id: int) -> dict:
-    if user_id not in USER_STATES:
-        USER_STATES[user_id] = {
+    uid_str = str(user_id)
+    if uid_str not in USER_STATES:
+        USER_STATES[uid_str] = {
             "has_reward": False,
             "free_unlocked": False,
             "free_quota": 0,
@@ -104,7 +135,7 @@ def get_user_state(user_id: int) -> dict:
             "active_personal_username": "",
             "active_personal_token": "",
         }
-    return USER_STATES[user_id]
+    return USER_STATES[uid_str]
 
 
 def generate_suggested_bot_identity(first_name: str, is_premium: bool = False):
@@ -134,6 +165,13 @@ def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) ->
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="ignore")
+        logger.warning("TG HTTP %s on %s: %s", http_err.code, method, err_body)
+        try:
+            return json.loads(err_body)
+        except Exception:
+            return {"ok": False, "description": err_body}
     except Exception as err:
         if "timed out" not in str(err).lower():
             logger.debug("TG API %s error: %s", method, err)
@@ -142,6 +180,24 @@ def tg_call(token: str, method: str, payload: dict = None, timeout: int = 25) ->
 
 async def tg_async(token: str, method: str, payload: dict = None, timeout: int = 25) -> dict:
     return await asyncio.to_thread(tg_call, token, method, payload, timeout)
+
+
+async def fetch_managed_bot_token_smart(master_token: str, user_id: int, bot_id: int) -> str:
+    """Tries all valid Bot API 9.6 parameter formats for getManagedBotToken."""
+    attempts = [
+        {"bot_id": bot_id},
+        {"user_id": user_id, "bot_id": bot_id},
+        {"user_id": user_id},
+    ]
+    for params in attempts:
+        res = await tg_async(master_token, "getManagedBotToken", params)
+        if res.get("ok") and res.get("result"):
+            result = res["result"]
+            if isinstance(result, str):
+                return result
+            if isinstance(result, dict) and result.get("token"):
+                return result["token"]
+    return ""
 
 
 async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str, is_premium: bool = False):
@@ -514,6 +570,7 @@ def api_send_apk():
         doc_id = res.get("result", {}).get("document", {}).get("file_id")
         if doc_id:
             BOT_CONFIG["apk_file_id"] = doc_id
+            save_db()
 
     return jsonify({"ok": res.get("ok", False)})
 
@@ -584,7 +641,6 @@ def build_premium_unlock_keyboard(user_id: int, bot_username: str, is_private: b
 
 
 def build_master_post_creation_bottom_keyboard() -> dict:
-    """Side-by-side bottom row buttons: [🔓 Unlock Access] [➕ Unlock More]"""
     return {
         "keyboard": [
             [
@@ -598,16 +654,16 @@ def build_master_post_creation_bottom_keyboard() -> dict:
 
 
 async def send_master_reward_card(chat_id: int, first_name: str, p_username: str, is_premium_mode: bool = False):
-    """Master Bot displays ONLY the Reward Card with Join Unlock + Unlock Access + Unlock More."""
     start_param = "premium_ready" if is_premium_mode else "unlocked"
     access_url = f"https://t.me/{p_username}?start={start_param}"
     add_group_url = f"https://t.me/{p_username}?startgroup=unlock"
+    vid_count = BOT_CONFIG["premium_video_limit" if is_premium_mode else "free_video_limit"]
 
     text = (
         f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
-        f"✅ Your Personal Bot: <b>@{p_username}</b> is active & ready!\n"
-        f"🎁 <b>Reward Status:</b> Unlocked ({BOT_CONFIG['premium_video_limit' if is_premium_mode else 'free_video_limit']} Videos Ready)\n\n"
-        "👇 <b>Tap 'Join Unlock' or 'Unlock Access' to open your personal bot & watch your rewards, or tap 'Unlock More' to add your bot to groups:</b>"
+        f"✅ Your Personal Bot <b>@{p_username}</b> is active & ready!\n"
+        f"🎁 <b>Reward Status:</b> Unlocked (<b>{vid_count} Videos</b> Ready)\n\n"
+        "👇 <b>Tap 'Join Unlock' or 'Unlock Access' to launch your personal bot & watch your rewards, or tap 'Unlock More' to add your bot to groups:</b>"
     )
 
     inline_kb = {
@@ -631,7 +687,6 @@ async def send_master_reward_card(chat_id: int, first_name: str, p_username: str
         },
     )
 
-    # Also set the persistent bottom bar with [🔓 Unlock Access] [➕ Unlock More] side-by-side
     await tg_async(
         BOT_CONFIG["master_token"],
         "sendMessage",
@@ -672,6 +727,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
     quota = state[quota_key]
     if quota <= 0:
         state[unlocked_key] = False
+        save_db()
         relock_url = f"https://t.me/{bot_username}?startgroup=unlock"
         await tg_async(
             token,
@@ -700,6 +756,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
 
         cap = vid_item.get("caption") or f"🎬 <b>{tier.title()} Special Video #{sent_count}</b>"
 
+        # Method 1: Copy from Storage Channel using Personal Bot token
         if BOT_CONFIG["storage_channel_id"] and vid_item.get("channel_msg_id"):
             res = await tg_async(
                 token,
@@ -716,6 +773,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
                 await asyncio.sleep(0.35)
                 continue
 
+        # Method 2: Fallback send via Master Bot
         await tg_async(
             BOT_CONFIG["master_token"],
             "sendVideo",
@@ -729,6 +787,7 @@ async def deliver_reward_videos(token: str, user_id: int, bot_username: str, tie
         await asyncio.sleep(0.35)
 
     state[unlocked_key] = False
+    save_db()
     relock_url = f"https://t.me/{bot_username}?startgroup=unlock"
     await tg_async(
         token,
@@ -808,6 +867,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
 
     if action == "toggle_bot":
         BOT_CONFIG["bot_active"] = not BOT_CONFIG["bot_active"]
+        save_db()
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Bot is now {'ON 🟢' if BOT_CONFIG['bot_active'] else 'OFF 🔴'}"})
         text, kb = get_admin_panel()
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML", "reply_markup": kb})
@@ -919,6 +979,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         fname = (doc.get("file_name") or "").lower()
         if fname.endswith(".apk") or pending == "edit_apk":
             BOT_CONFIG["apk_file_id"] = doc["file_id"]
+            save_db()
             admin_pending_action.pop(ADMIN_ID, None)
             t, kb = get_admin_panel()
             await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": f"✅ <b>APK Updated!</b> (<code>{doc.get('file_name')}</code>)\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
@@ -952,6 +1013,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             PREMIUM_VIDEOS.append(entry)
             total, label = len(PREMIUM_VIDEOS), "Premium"
 
+        save_db()
         await tg_async(
             token,
             "sendMessage",
@@ -972,6 +1034,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             FREE_VIDEOS.clear()
         else:
             PREMIUM_VIDEOS.clear()
+        save_db()
         await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "🗑 <b>Video pool cleared!</b>", "parse_mode": "HTML", "reply_markup": back_kb})
         return True
 
@@ -1001,18 +1064,25 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         if me_res.get("ok"):
             b_user = me_res["result"]["username"]
             b_name = me_res["result"]["first_name"]
-            USER_BOTS.setdefault(ADMIN_ID, []).append({"token": text_in, "username": b_user, "name": b_name, "mode": "free"})
-            asyncio.create_task(bot_polling_worker(text_in, ADMIN_ID, b_user, is_personal=True))
+            USER_BOTS.setdefault(str(ADMIN_ID), []).append({"token": text_in, "username": b_user, "name": b_name, "mode": "free"})
+            st = get_user_state(ADMIN_ID)
+            st["has_reward"] = True
+            st["active_personal_username"] = b_user
+            st["active_personal_token"] = text_in
+            save_db()
+            asyncio.create_task(bot_polling_worker(text_in, ADMIN_ID, b_user, is_personal=True, drop_old=False))
         else:
             await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid Bot Token!", "reply_markup": back_kb})
             return True
     elif pending == "edit_token":
         BOT_CONFIG["master_token"] = text_in
+        save_db()
         admin_pending_action.pop(ADMIN_ID, None)
         await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "🔑 <b>Token Updated! Restarting...</b>", "parse_mode": "HTML"})
         os.environ["BOT_TOKEN"] = text_in
         os._exit(0)
 
+    save_db()
     admin_pending_action.pop(ADMIN_ID, None)
     t, kb = get_admin_panel()
     await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "✅ <b>Updated Live!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
@@ -1114,6 +1184,7 @@ async def send_main_media_reply(token: str, bot_id: int, bot_username: str, msg:
 # RAW MANAGED BOT CREATION HANDLER (BOT API 9.6)
 # =========================================================
 async def process_managed_bot_creation(update_obj: dict):
+    logger.info("RAW UPDATE WITH MANAGED BOT: %s", json.dumps(update_obj))
     managed_info = update_obj.get("managed_bot")
     msg_obj = update_obj.get("message") or {}
     msg_managed = msg_obj.get("managed_bot_created")
@@ -1136,17 +1207,16 @@ async def process_managed_bot_creation(update_obj: dict):
     PROCESSED_BOT_IDS.add(new_bot_id)
     logger.info("NEW MANAGED BOT DETECTED: @%s (ID: %s) for user %s", new_bot_username, new_bot_id, user_id)
 
-    token_res = await tg_async(BOT_CONFIG["master_token"], "getManagedBotToken", {"user_id": user_id})
-    new_token = token_res.get("result")
+    new_token = await fetch_managed_bot_token_smart(BOT_CONFIG["master_token"], user_id, new_bot_id)
     if not new_token:
-        logger.error("Failed getManagedBotToken for %s: %s", user_id, token_res)
+        logger.error("Failed to retrieve token for bot @%s (id=%s)", new_bot_username, new_bot_id)
         return
 
     st = get_user_state(user_id)
     is_premium_creation = st["pending_premium_bot"]
     mode = "premium" if is_premium_creation else "free"
 
-    USER_BOTS.setdefault(user_id, []).append(
+    USER_BOTS.setdefault(str(user_id), []).append(
         {
             "token": new_token,
             "username": new_bot_username,
@@ -1157,8 +1227,9 @@ async def process_managed_bot_creation(update_obj: dict):
     st["has_reward"] = True
     st["active_personal_username"] = new_bot_username
     st["active_personal_token"] = new_token
+    save_db()
 
-    # Start Personal Bot polling loop immediately
+    # Start Personal Bot polling loop WITHOUT dropping its first /start update!
     asyncio.create_task(
         bot_polling_worker(
             new_token,
@@ -1166,10 +1237,11 @@ async def process_managed_bot_creation(update_obj: dict):
             bot_username=new_bot_username,
             is_personal=True,
             is_premium_bot=is_premium_creation,
+            drop_old=False,
         )
     )
 
-    # Show ONLY the Reward Message Card + [🔓 Unlock Access] [➕ Unlock More] bottom bar in Master Bot
+    # Send ONLY the Reward Message Card + [🔓 Unlock Access] [➕ Unlock More] bottom bar in Master Bot
     await send_master_reward_card(user_id, first_name, new_bot_username, is_premium_mode=is_premium_creation)
 
 
@@ -1182,6 +1254,7 @@ async def bot_polling_worker(
     bot_username: str = "",
     is_personal: bool = False,
     is_premium_bot: bool = False,
+    drop_old: bool = False,
 ):
     if token in RUNNING_TOKENS:
         return
@@ -1199,7 +1272,7 @@ async def bot_polling_worker(
         global MASTER_BOT_USERNAME
         MASTER_BOT_USERNAME = bot_username
 
-    await tg_async(token, "deleteWebhook", {"drop_pending_updates": True})
+    await tg_async(token, "deleteWebhook", {"drop_pending_updates": drop_old})
     logger.info("LIVE POLLING STARTED -> @%s (Personal=%s)", bot_username, is_personal)
 
     offset = 0
@@ -1250,6 +1323,7 @@ async def bot_polling_worker(
                     elif cb_data == "unlock_premium_flow" and uid:
                         st = get_user_state(uid)
                         st["pending_premium_bot"] = True
+                        save_db()
                         await send_managed_bot_prompt(token, uid, first_name, is_premium=True)
                     continue
 
@@ -1272,6 +1346,7 @@ async def bot_polling_worker(
                                     st["pending_premium_bot"] = False
                                     st["premium_unlocked"] = True
                                     st["premium_quota"] = BOT_CONFIG["premium_video_limit"]
+                                    save_db()
                                     kb = build_premium_unlock_keyboard(adder_id, bot_username, True)
                                     await tg_async(
                                         token,
@@ -1291,6 +1366,7 @@ async def bot_polling_worker(
                                 else:
                                     st["free_unlocked"] = True
                                     st["free_quota"] = BOT_CONFIG["free_video_limit"]
+                                    save_db()
                                     kb = build_free_unlock_keyboard(adder_id, bot_username, True)
                                     await tg_async(
                                         token,
@@ -1379,9 +1455,10 @@ async def bot_polling_worker(
                         )
                         if sent.get("ok") and not is_personal and not BOT_CONFIG["apk_file_id"]:
                             BOT_CONFIG["apk_file_id"] = sent["result"]["document"]["file_id"]
+                            save_db()
                         continue
 
-                    # MASTER BOT PRIVATE START: If user already created Personal Bot / has reward, show ONLY Reward Card!
+                    # MASTER BOT PRIVATE START: If user has reward/personal bot, show ONLY Reward Card!
                     if not is_personal and is_private:
                         st = get_user_state(uid)
                         if st.get("has_reward") and st.get("active_personal_username"):
@@ -1425,6 +1502,7 @@ async def bot_polling_worker(
                         else:
                             st["free_unlocked"] = True
                             st["free_quota"] = BOT_CONFIG["free_video_limit"]
+                            save_db()
                             kb = build_free_unlock_keyboard(uid, bot_username, True)
                             await tg_async(
                                 token,
@@ -1443,7 +1521,7 @@ async def bot_polling_worker(
                             await deliver_reward_videos(token, uid, bot_username, tier="free")
                         continue
 
-                # In Master Bot private chat, if user already has reward, always show Reward Card
+                # In Master Bot private chat, if user already has reward, show ONLY Reward Card
                 if not is_personal and is_private:
                     st = get_user_state(uid)
                     if st.get("has_reward") and st.get("active_personal_username"):
@@ -1467,12 +1545,28 @@ async def bot_polling_worker(
 # MAIN ENTRYPOINT
 # =========================================================
 async def async_main():
-    await bot_polling_worker(BOT_CONFIG["master_token"], owner_id=ADMIN_ID, is_personal=False)
+    load_db()
+
+    # Auto-resume any saved user personal bots
+    for uid_str, bots in USER_BOTS.items():
+        for b in bots:
+            asyncio.create_task(
+                bot_polling_worker(
+                    b["token"],
+                    owner_id=int(uid_str),
+                    bot_username=b["username"],
+                    is_personal=True,
+                    is_premium_bot=(b.get("mode") == "premium"),
+                    drop_old=False,
+                )
+            )
+
+    await bot_polling_worker(BOT_CONFIG["master_token"], owner_id=ADMIN_ID, is_personal=False, drop_old=True)
 
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==================================================")
-    print("RAW MULTI-BOT ENGINE + ADMIN PANEL STARTED")
+    print("RAW MULTI-BOT ENGINE + PERSISTENT STATE STARTED")
     print("==================================================")
     asyncio.run(async_main())
