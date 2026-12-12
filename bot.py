@@ -66,7 +66,6 @@ USER_STATES = {}     # {str(owner_user_id): {...}}
 RUNNING_TOKENS = set()
 PROCESSED_BOT_IDS = set()
 
-# Single-bot per group coordinator & global message cleanup trackers
 GROUP_BOT_MEMBERS = {}
 GROUP_LAST_MSG = {}
 PRIVATE_BOT_MSGS = {}
@@ -201,8 +200,32 @@ def is_token_revoked_or_deleted(api_res: dict) -> bool:
     return False
 
 
+async def backup_user_bot_to_channel(owner_id: int, bot_record: dict):
+    """
+    Saves a lightweight JSON backup in the Private Storage Channel so even if Render redeploys
+    and wipes /tmp, all users' Personal Bots survive restarts automatically!
+    """
+    ch_id = BOT_CONFIG.get("storage_channel_id")
+    if not ch_id:
+        return
+    try:
+        backup_payload = json.dumps({"owner_id": owner_id, "bot": bot_record})
+        await tg_async(
+            BOT_CONFIG["master_token"],
+            "sendMessage",
+            {
+                "chat_id": int(ch_id),
+                "text": f"#BOT_BACKUP\n<code>{backup_payload}</code>",
+                "parse_mode": "HTML",
+                "disable_notification": True,
+            },
+        )
+    except Exception as e:
+        logger.debug("Channel backup skipped: %s", e)
+
+
 # =========================================================
-# SINGLE-BOT PER GROUP COORDINATOR & FAILOVER MANAGER
+# SINGLE-BOT PER GROUP COORDINATOR & CLEANUP HELPERS
 # =========================================================
 def register_bot_in_group(chat_id: int, bot_id: int, is_personal: bool):
     members = GROUP_BOT_MEMBERS.setdefault(chat_id, [])
@@ -235,17 +258,14 @@ def is_bot_designated_group_responder(chat_id: int, bot_id: int, is_personal: bo
     return members[0] == bot_id
 
 
-async def track_private_msg(token: str, bot_id: int, chat_id: int, message_id: int):
+async def track_private_msg(bot_id: int, chat_id: int, message_id: int):
     key = f"{bot_id}:{chat_id}"
     PRIVATE_BOT_MSGS.setdefault(key, []).append(message_id)
 
 
-async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, extra_msg_ids: list = None):
-    """Deletes all tracked bot messages plus any extra service/user message IDs in private chat."""
-    if extra_msg_ids:
-        for mid in extra_msg_ids:
-            if mid:
-                await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": mid})
+async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, user_msg_id: int = 0):
+    if user_msg_id:
+        await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": user_msg_id})
 
     key = f"{bot_id}:{chat_id}"
     old_ids = PRIVATE_BOT_MSGS.pop(key, [])
@@ -305,7 +325,7 @@ async def handle_personal_bot_deleted(owner_id: int, deleted_token: str, deleted
             },
         )
         if res.get("ok"):
-            await track_private_msg(BOT_CONFIG["master_token"], MASTER_BOT_ID, owner_id, res["result"]["message_id"])
+            await track_private_msg(MASTER_BOT_ID, owner_id, res["result"]["message_id"])
         await send_managed_bot_prompt(BOT_CONFIG["master_token"], owner_id, "Friend", is_premium=False, skip_existing_check=True)
 
 
@@ -459,7 +479,7 @@ async def send_managed_bot_prompt(
         },
     )
     if res.get("ok"):
-        await track_private_msg(token, MASTER_BOT_ID, chat_id, res["result"]["message_id"])
+        await track_private_msg(MASTER_BOT_ID, chat_id, res["result"]["message_id"])
     return res
 
 
@@ -873,37 +893,39 @@ async def send_master_reward_card(
     first_name: str,
     p_username: str,
     is_premium_mode: bool = False,
-    extra_ids_to_delete: list = None,
+    user_msg_id_to_delete: int = 0,
 ):
     """
-    Cleans all previous chat messages (including service/user messages) and displays ONLY
-    the single clean 'Successfully Unlocked Rewards' card:
-    - [🔓 Join Unlock] -> opens https://t.me/+4ZhQCMSJ2jNlOTg1 (without bot username)
-    - [🔓 Unlock Access] -> opens user's Personal Bot (https://t.me/<personal_bot>?start=unlocked)
-    - [➕ Unlock More] -> adds Personal Bot to groups
+    Deletes all previous messages in Master Bot private chat and sends ONLY ONE clean
+    'Successfully Unlocked Rewards' card with:
+      - [🔓 Join Unlock] -> opens https://t.me/+4ZhQCMSJ2jNlOTg1 (no bot username in label)
+      - [🔓 Unlock Access] -> opens user's Personal Created Bot
+      - [➕ Unlock More] -> adds Personal Bot to groups
+      - Bottom bar: [🔓 Unlock Access] [➕ Unlock More]
     """
     await clear_previous_private_msgs(
         BOT_CONFIG["master_token"],
         MASTER_BOT_ID,
         chat_id,
-        extra_msg_ids=extra_ids_to_delete,
+        user_msg_id=user_msg_id_to_delete,
     )
 
     start_param = "premium_ready" if is_premium_mode else "unlocked"
     personal_bot_url = f"https://t.me/{p_username}?start={start_param}"
     add_group_url = f"https://t.me/{p_username}?startgroup=unlock"
+    join_unlock_url = BOT_CONFIG["unlock_url"]
     vid_count = BOT_CONFIG["premium_video_limit" if is_premium_mode else "free_video_limit"]
 
     text = (
         f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
         f"✅ <b>Verified Personal Bot:</b> @{p_username}\n"
         f"🎁 <b>Reward Status:</b> Unlocked (<b>{vid_count} Videos</b> Ready)\n\n"
-        "👇 <b>Tap 'Join Unlock' to join the VIP channel, 'Unlock Access' to launch your personal bot, or 'Unlock More' to add it to groups:</b>"
+        "👇 <b>Tap 'Join Unlock' to join the channel, 'Unlock Access' to open your personal bot, or 'Unlock More' to add it to groups:</b>"
     )
 
     inline_kb = {
         "inline_keyboard": [
-            [{"text": "🔓 Join Unlock", "url": BOT_CONFIG["unlock_url"]}],
+            [{"text": "🔓 Join Unlock", "url": join_unlock_url}],
             [
                 {"text": "🔓 Unlock Access", "url": personal_bot_url},
                 {"text": "➕ Unlock More", "url": add_group_url},
@@ -922,9 +944,9 @@ async def send_master_reward_card(
         },
     )
     if r1.get("ok"):
-        await track_private_msg(BOT_CONFIG["master_token"], MASTER_BOT_ID, chat_id, r1["result"]["message_id"])
+        await track_private_msg(MASTER_BOT_ID, chat_id, r1["result"]["message_id"])
 
-    # Set the persistent bottom bar [🔓 Unlock Access] [➕ Unlock More] silently without extra clutter text
+    # Set persistent bottom keyboard silently by sending & deleting a tiny zero-width/status helper or attaching cleanly
     r2 = await tg_async(
         BOT_CONFIG["master_token"],
         "sendMessage",
@@ -935,7 +957,6 @@ async def send_master_reward_card(
         },
     )
     if r2.get("ok"):
-        # Delete the tiny trigger message immediately so ONLY the single Reward Card remains visible while keeping bottom buttons!
         await tg_async(
             BOT_CONFIG["master_token"],
             "deleteMessage",
@@ -1339,13 +1360,15 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             b_user = me_res["result"]["username"]
             b_name = me_res["result"]["first_name"]
             b_id = me_res["result"]["id"]
-            USER_BOTS.setdefault(str(ADMIN_ID), []).append({"bot_id": b_id, "token": text_in, "username": b_user, "name": b_name, "mode": "free"})
+            rec = {"bot_id": b_id, "token": text_in, "username": b_user, "name": b_name, "mode": "free"}
+            USER_BOTS.setdefault(str(ADMIN_ID), []).append(rec)
             st = get_user_state(ADMIN_ID)
             st["has_reward"] = True
             st["active_personal_bot_id"] = b_id
             st["active_personal_username"] = b_user
             st["active_personal_token"] = text_in
             save_db()
+            await backup_user_bot_to_channel(ADMIN_ID, rec)
             asyncio.create_task(bot_polling_worker(text_in, ADMIN_ID, b_user, is_personal=True, drop_old=False))
         else:
             await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid or Deleted Bot Token!", "reply_markup": back_kb})
@@ -1468,7 +1491,7 @@ async def send_main_media_reply(token: str, bot_id: int, bot_username: str, msg:
         if not is_private:
             GROUP_LAST_MSG[chat_id] = {"bot_token": token, "message_id": new_msg_id}
         else:
-            await track_private_msg(token, bot_id, chat_id, new_msg_id)
+            await track_private_msg(bot_id, chat_id, new_msg_id)
 
 
 # =========================================================
@@ -1492,9 +1515,13 @@ async def process_managed_bot_creation(update_obj: dict):
     new_bot_username = bot_data.get("username", "")
     new_bot_name = bot_data.get("first_name", "Personal Bot")
 
-    # Attempt to delete the "You created ... bot" service message if present
+    # Auto-delete the "You created ... Special bot for LOCAL UNLOCK to manage" service message
     if user_id and service_msg_id:
-        await tg_async(BOT_CONFIG["master_token"], "deleteMessage", {"chat_id": user_id, "message_id": service_msg_id})
+        await tg_async(
+            BOT_CONFIG["master_token"],
+            "deleteMessage",
+            {"chat_id": user_id, "message_id": service_msg_id},
+        )
 
     if not user_id or not new_bot_id or new_bot_id in PROCESSED_BOT_IDS:
         return
@@ -1512,20 +1539,22 @@ async def process_managed_bot_creation(update_obj: dict):
     is_premium_creation = st["pending_premium_bot"]
     mode = "premium" if is_premium_creation else "free"
 
-    USER_BOTS[str(user_id)] = [
-        {
-            "bot_id": new_bot_id,
-            "token": new_token,
-            "username": actual_username,
-            "name": new_bot_name,
-            "mode": mode,
-        }
-    ]
+    bot_rec = {
+        "bot_id": new_bot_id,
+        "token": new_token,
+        "username": actual_username,
+        "name": new_bot_name,
+        "mode": mode,
+    }
+    USER_BOTS[str(user_id)] = [bot_rec]
     st["has_reward"] = True
     st["active_personal_bot_id"] = new_bot_id
     st["active_personal_username"] = actual_username
     st["active_personal_token"] = new_token
     save_db()
+
+    # Backup to Storage Channel so Render redeploys never lose this bot!
+    await backup_user_bot_to_channel(user_id, bot_rec)
 
     asyncio.create_task(
         bot_polling_worker(
@@ -1538,13 +1567,7 @@ async def process_managed_bot_creation(update_obj: dict):
         )
     )
 
-    await send_master_reward_card(
-        user_id,
-        first_name,
-        actual_username,
-        is_premium_mode=is_premium_creation,
-        extra_ids_to_delete=[service_msg_id] if service_msg_id else None,
-    )
+    await send_master_reward_card(user_id, first_name, actual_username, is_premium_mode=is_premium_creation)
 
 
 # =========================================================
@@ -1704,6 +1727,11 @@ async def bot_polling_worker(
                 if not msg:
                     continue
 
+                # Auto-delete "You created ... Special bot" service message if it arrives separately
+                if "managed_bot_created" in msg:
+                    await tg_async(token, "deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
+                    continue
+
                 if any(k in msg for k in ("new_chat_members", "left_chat_member", "group_chat_created")):
                     continue
 
@@ -1731,10 +1759,10 @@ async def bot_polling_worker(
                                 first_name,
                                 p_user,
                                 is_premium_mode=st.get("premium_unlocked", False),
-                                extra_ids_to_delete=[msg_id],
+                                user_msg_id_to_delete=msg_id,
                             )
                         else:
-                            await clear_previous_private_msgs(token, bot_id, chat_id, extra_msg_ids=[msg_id])
+                            await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                             url = f"https://t.me/{p_user}?startgroup=unlock"
                             r_more = await tg_async(
                                 token,
@@ -1747,7 +1775,7 @@ async def bot_polling_worker(
                                 },
                             )
                             if r_more.get("ok"):
-                                await track_private_msg(token, bot_id, chat_id, r_more["result"]["message_id"])
+                                await track_private_msg(bot_id, chat_id, r_more["result"]["message_id"])
                     continue
 
                 # Handle /start commands
@@ -1786,7 +1814,7 @@ async def bot_polling_worker(
                                 first_name,
                                 existing["username"],
                                 is_premium_mode=st.get("premium_unlocked", False),
-                                extra_ids_to_delete=[msg_id],
+                                user_msg_id_to_delete=msg_id,
                             )
                             continue
 
@@ -1851,7 +1879,7 @@ async def bot_polling_worker(
                             first_name,
                             existing["username"],
                             is_premium_mode=st.get("premium_unlocked", False),
-                            extra_ids_to_delete=[msg_id],
+                            user_msg_id_to_delete=msg_id,
                         )
                         continue
 
@@ -1889,6 +1917,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==================================================")
-    print("RAW MULTI-BOT ENGINE + CLEAN REWARD UI STARTED")
+    print("RAW MULTI-BOT ENGINE + CLEAN REWARD CARD STARTED")
     print("==================================================")
     asyncio.run(async_main())
