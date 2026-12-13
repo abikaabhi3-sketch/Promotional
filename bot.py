@@ -54,7 +54,7 @@ BOT_CONFIG = {
     "apk_file_id": None,
     "btn3_name": "🔓 Share & Unlock",
     "unlock_url": "https://t.me/+4ZhQCMSJ2jNlOTg1",
-    "free_video_limit": 5,       # Batch size per unlock & per Next Video tap (e.g. 5 or 10)
+    "free_video_limit": 5,
     "premium_batch_limit": 20,
     "upi_id": "ningthibileikol@upi",
     "qr_image_url": "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=upi://pay?pa=ningthibileikol@upi",
@@ -216,11 +216,6 @@ def load_db():
 
 
 async def sync_state_to_storage_channel():
-    """
-    Saves & pins the full JSON backup (User Bots, Cumulative Unlocked Free Rewards,
-    Subscriptions, Channels, and Media) in the Private Storage Channel so restarts/updates
-    preserve every user's unlocked free reward balance & subscriptions automatically.
-    """
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -335,16 +330,15 @@ def get_user_state(user_id: int) -> dict:
     if uid_str not in USER_STATES:
         USER_STATES[uid_str] = {
             "has_reward": False,
-            "total_free_unlocked": 0,   # Cumulative free videos unlocked (initial + group adds)
-            "free_watched_idx": 0,      # Current playback cursor inside total_free_unlocked
-            "unlocked_groups": [],      # Group IDs where owner added their personal bot
+            "total_free_unlocked": 0,
+            "free_watched_idx": 0,
+            "unlocked_groups": [],
             "active_personal_bot_id": 0,
             "active_personal_username": "",
             "active_personal_token": "",
             "active_premium_channel": "",
         }
     st = USER_STATES[uid_str]
-    # Migrate legacy keys if present
     if "total_free_unlocked" not in st:
         st["total_free_unlocked"] = st.pop("free_quota", 0)
     if "free_watched_idx" not in st:
@@ -992,6 +986,22 @@ async def send_managed_bot_prompt(
 
 
 # =========================================================
+# KEEP-ALIVE / HEALTH WEB SERVER FOR RENDER
+# =========================================================
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def home():
+    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)}"
+
+
+def run_web():
+    port = int(os.environ.get("PORT", 8080))
+    web_app.run(host="0.0.0.0", port=port)
+
+
+# =========================================================
 # BUTTON, KEYBOARD & PREMIUM STORE BUILDERS
 # =========================================================
 ANDROID_STORE_URL = "https://appteka.store/app/0bar348335"
@@ -1041,12 +1051,6 @@ def build_main_keyboard(
 
 
 def build_free_video_card_keyboard(user_id: int, bot_username: str, has_more_free: bool = True) -> dict:
-    """
-    Attached to Free Reward videos & cards:
-      - Row 1: [🌐 iOS WebApp] | [📲 Android App] (opens https://appteka.store/app/0bar348335)
-      - Row 2: [⏭ Next Video] (while user still has unlocked free videos left) OR [➕ Unlock More] (on last unlocked video!) | [💎 Premium]
-      - Row 3: [🔙 Back]
-    """
     android_url = get_android_app_url()
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
 
@@ -1088,10 +1092,6 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
 
 
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
-    """
-    Persistent Bottom Reply Keyboard for Personal Bot Owner:
-    - Includes [🎁 My Reward], active subscribed Premium Channels, [💎 Premium], and [📋 My Plan] (2 per row).
-    """
     active_subs = get_active_user_subscriptions(user_id)
     all_buttons = [{"text": "🎁 My Reward"}]
 
@@ -1526,12 +1526,6 @@ async def deliver_free_reward_videos(
     bot_username: str,
     restart_from_zero: bool = False,
 ):
-    """
-    Delivers unlocked Free Reward videos in batches of `free_video_limit` (e.g. 5 or 10).
-    - While `free_watched_idx < total_free_unlocked`, shows [⏭ Next Video] on cards.
-    - When `free_watched_idx >= total_free_unlocked`, shows [➕ Unlock More] on the last video!
-    - User can replay their unlocked total anytime via `🎁 My Reward` or `▶️ PLAY VIDEOS`.
-    """
     state = get_user_state(user_id)
     pool = FREE_VIDEOS
 
@@ -1562,7 +1556,6 @@ async def deliver_free_reward_videos(
         return
 
     if restart_from_zero or state.get("free_watched_idx", 0) >= total_unlocked:
-        # Wrap around from #1 so user can always access their unlocked videos anytime!
         state["free_watched_idx"] = 0
 
     start_idx = state.get("free_watched_idx", 0)
@@ -1570,12 +1563,10 @@ async def deliver_free_reward_videos(
     batch_size = BOT_CONFIG["free_video_limit"]
     to_send = min(batch_size, remaining_unlocked)
 
-    sent_count = 0
-    for step in range(to_send):
-        current_pos = state["free_watched_idx"] + 1  # 1-based index out of total_unlocked
+    for _ in range(to_send):
+        current_pos = state["free_watched_idx"] + 1
         vid_item = pool[state["free_watched_idx"] % len(pool)]
         state["free_watched_idx"] += 1
-        sent_count += 1
 
         is_still_more = state["free_watched_idx"] < total_unlocked
         video_kb = build_free_video_card_keyboard(user_id, bot_username, has_more_free=is_still_more)
@@ -2690,7 +2681,6 @@ async def process_managed_bot_creation(update_obj: dict):
     }
     USER_BOTS[str(user_id)] = [bot_rec]
     st["has_reward"] = True
-    # Initial unlock upon Personal Bot creation = Admin's free_video_limit (e.g. 5 or 10)
     if st.get("total_free_unlocked", 0) <= 0:
         st["total_free_unlocked"] = BOT_CONFIG["free_video_limit"]
     st["active_personal_bot_id"] = new_bot_id
@@ -2912,7 +2902,6 @@ async def bot_polling_worker(
                         if old_st in ("left", "kicked") and new_st in ("member", "administrator"):
                             register_bot_in_group(chat_id, bot_id, is_personal=is_personal)
 
-                            # Accumulate unlocked free videos (+free_video_limit per group!)
                             if is_personal and adder.get("id") == owner_id:
                                 adder_name = adder.get("first_name", "Friend")
                                 st = get_user_state(owner_id)
@@ -2923,7 +2912,6 @@ async def bot_polling_worker(
                                     unlocked_groups.append(chat_id)
                                     st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
                                 else:
-                                    # Even if re-added, add batch reward so user progress is never blocked
                                     st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
 
                                 save_db(sync_cloud=True)
