@@ -108,11 +108,19 @@ MAX_CACHE_SIZE = 5000
 FREE_VIDEOS = []
 USER_BOTS = {}            # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "owner_name": str}]}
 USER_STATES = {}          # {str(owner_user_id): {...}}
-# {str(user_id): {channel_id: {"activated_at": float, "expires_at": float, "plan_label": str, "price": str, "idx": int}}}
-USER_SUBSCRIPTIONS = {}
+USER_SUBSCRIPTIONS = {}   # {str(user_id): {channel_id: {"activated_at": float, "expires_at": float, "plan_label": str, "price": str, "idx": int}}}
 USER_PAYMENT_FLOW = {}    # {str(user_id): {...}}
 PENDING_PAYMENTS = {}     # {pay_id: {...}}
 ACTIVE_PREMIUM_MSGS = {}  # {str(user_id): [{"bot_token": str, "chat_id": int, "message_id": int}]}
+
+# Anchor message IDs that hold the persistent bottom ReplyKeyboard (NEVER deleted by clear_previous_private_msgs!)
+PERSISTENT_MENU_ANCHORS = {}  # {f"{bot_id}:{chat_id}": message_id}
+
+# Live Support Chat Routing (User <-> Personal/Master Bot <-> Admin)
+# Maps admin_chat_msg_id -> {"target_user_id": int, "via_token": str, "via_bot_username": str, "user_name": str}
+ADMIN_CHAT_BRIDGE = {}
+# Maps admin_pending_reply -> {"target_user_id": int, "via_token": str, "via_bot_username": str, "user_name": str}
+ADMIN_ACTIVE_REPLY_TARGET = {}
 
 RUNNING_TOKENS = set()
 PROCESSED_BOT_IDS = set()
@@ -318,6 +326,8 @@ def cleanup_memory():
     for store in (media_toggle, user_cooldown, GROUP_LAST_MSG, PRIVATE_BOT_MSGS):
         if len(store) > MAX_CACHE_SIZE:
             store.clear()
+    if len(ADMIN_CHAT_BRIDGE) > 2000:
+        ADMIN_CHAT_BRIDGE.clear()
 
 
 def get_user_state(user_id: int) -> dict:
@@ -454,7 +464,7 @@ def relay_photo_via_personal_bot_sync(
     master_file_id: str,
     chat_id: int,
     caption: str,
-    reply_markup: dict,
+    reply_markup: dict = None,
 ) -> dict:
     try:
         file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
@@ -473,8 +483,10 @@ def relay_photo_via_personal_bot_sync(
             "chat_id": str(chat_id),
             "caption": caption,
             "parse_mode": "HTML",
-            "reply_markup": json.dumps(reply_markup),
         }
+        if reply_markup:
+            fields["reply_markup"] = json.dumps(reply_markup)
+
         for k, v in fields.items():
             body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
             body_parts.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
@@ -482,7 +494,7 @@ def relay_photo_via_personal_bot_sync(
 
         body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
         body_parts.append(
-            b'Content-Disposition: form-data; name="photo"; filename="qr.jpg"\r\n'
+            b'Content-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
             b"Content-Type: image/jpeg\r\n\r\n"
         )
         body_parts.append(photo_bytes)
@@ -497,7 +509,7 @@ def relay_photo_via_personal_bot_sync(
         with urllib.request.urlopen(req, timeout=45) as up_resp:
             return json.loads(up_resp.read().decode("utf-8"))
     except Exception as err:
-        logger.error("QR relay failed: %s", err)
+        logger.error("Photo relay failed: %s", err)
         return {"ok": False, "description": str(err)}
 
 
@@ -510,7 +522,7 @@ def is_token_revoked_or_deleted(api_res: dict) -> bool:
 
 
 # =========================================================
-# CLEANUP & SINGLE-BOT GROUP COORDINATOR
+# PERSISTENT BOTTOM MENU ANCHOR & CLEANUP HELPERS
 # =========================================================
 def register_bot_in_group(chat_id: int, bot_id: int, is_personal: bool):
     members = GROUP_BOT_MEMBERS.setdefault(chat_id, [])
@@ -547,12 +559,49 @@ async def track_private_msg(bot_id: int, chat_id: int, message_id: int):
 
 
 async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, user_msg_id: int = 0):
+    """
+    Deletes previous transient messages in private chat while STRICTLY PROTECTING
+    the persistent bottom menu anchor message so the bottom menu NEVER hides or closes!
+    """
     if user_msg_id:
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": user_msg_id})
+
     key = f"{bot_id}:{chat_id}"
+    anchor_id = PERSISTENT_MENU_ANCHORS.get(key)
     old_ids = PRIVATE_BOT_MSGS.pop(key, [])
     for mid in old_ids:
+        if anchor_id and mid == anchor_id:
+            continue
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": mid})
+
+
+async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_id: int, force_refresh: bool = False):
+    """
+    Sends/updates a dedicated persistent menu anchor message for the Personal Bot owner.
+    Because `clear_previous_private_msgs` never deletes this anchor message, Telegram keeps
+    the bottom reply keyboard open permanently across every video, plan, and chat reply!
+    """
+    key = f"{bot_id}:{owner_id}"
+    existing_anchor = PERSISTENT_MENU_ANCHORS.get(key)
+
+    if existing_anchor and not force_refresh:
+        return
+
+    if existing_anchor:
+        await tg_async(token, "deleteMessage", {"chat_id": owner_id, "message_id": existing_anchor})
+
+    res = await tg_async(
+        token,
+        "sendMessage",
+        {
+            "chat_id": owner_id,
+            "text": "👑 <b>Personal VIP Control Menu Active</b>\n<i>Use the bottom buttons anytime to open your VIP channels, plans, or support chat:</i>",
+            "parse_mode": "HTML",
+            "reply_markup": build_personal_bot_bottom_keyboard(owner_id),
+        },
+    )
+    if res.get("ok"):
+        PERSISTENT_MENU_ANCHORS[key] = res["result"]["message_id"]
 
 
 async def clear_user_premium_videos(user_id: int):
@@ -566,6 +615,146 @@ async def clear_user_premium_videos(user_id: int):
         )
     if items:
         save_db(sync_cloud=False)
+
+
+# =========================================================
+# TWO-WAY LIVE SUPPORT CHAT BRIDGE (USER <-> BOT <-> ADMIN)
+# =========================================================
+async def forward_user_chat_to_admin(
+    via_token: str,
+    via_bot_username: str,
+    is_personal: bool,
+    msg: dict,
+):
+    """
+    Forwards any user/owner message sent to Master Bot OR any Personal Bot directly
+    to Admin (8844973990) in Master Bot chat, with inline [💬 Reply to User] and Swipe-to-Reply support!
+    """
+    sender = msg.get("from", {})
+    uid = sender.get("id", 0)
+    if not uid or uid == ADMIN_ID:
+        return
+
+    user_name = sender.get("first_name", "User")
+    u_tag = f"@{sender['username']}" if sender.get("username") else "No Username"
+    source_label = f"Personal Bot @{via_bot_username}" if is_personal else f"Master Bot @{via_bot_username}"
+
+    text_body = msg.get("text") or msg.get("caption") or ""
+    media_note = ""
+    if msg.get("photo"):
+        media_note = "[Photo Attached]"
+    elif msg.get("video"):
+        media_note = "[Video Attached]"
+    elif msg.get("voice"):
+        media_note = "[Voice Message]"
+    elif msg.get("document"):
+        media_note = f"[File: {msg['document'].get('file_name', 'document')}]"
+    elif msg.get("sticker"):
+        media_note = "[Sticker]"
+
+    header = (
+        "📩 <b>NEW USER MESSAGE</b>\n"
+        f"👤 <b>From:</b> {user_name} ({u_tag})\n"
+        f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+        f"🤖 <b>Via:</b> {source_label}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{text_body if text_body else media_note}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>(Swipe-reply to this message OR tap button below to reply)</i>"
+    )
+
+    reply_kb = {
+        "inline_keyboard": [
+            [{"text": f"💬 Reply to {user_name}", "callback_data": f"adm_chat_reply:{uid}:{via_bot_username}"}]
+        ]
+    }
+
+    sent_admin_msg = None
+    if msg.get("photo"):
+        photo_id = msg["photo"][-1]["file_id"]
+        if via_token == BOT_CONFIG["master_token"]:
+            sent_admin_msg = await tg_async(
+                BOT_CONFIG["master_token"],
+                "sendPhoto",
+                {"chat_id": ADMIN_ID, "photo": photo_id, "caption": header, "parse_mode": "HTML", "reply_markup": reply_kb},
+            )
+        else:
+            sent_admin_msg = await asyncio.to_thread(
+                relay_photo_via_personal_bot_sync,
+                via_token,
+                BOT_CONFIG["master_token"],
+                photo_id,
+                ADMIN_ID,
+                header,
+                reply_kb,
+            )
+    else:
+        sent_admin_msg = await tg_async(
+            BOT_CONFIG["master_token"],
+            "sendMessage",
+            {"chat_id": ADMIN_ID, "text": header, "parse_mode": "HTML", "reply_markup": reply_kb},
+        )
+
+    if sent_admin_msg and sent_admin_msg.get("ok"):
+        admin_msg_id = sent_admin_msg["result"]["message_id"]
+        ADMIN_CHAT_BRIDGE[admin_msg_id] = {
+            "target_user_id": uid,
+            "via_token": via_token,
+            "via_bot_username": via_bot_username,
+            "user_name": user_name,
+        }
+
+
+async def deliver_admin_reply_to_user(target_info: dict, admin_msg: dict) -> bool:
+    """Delivers Admin's reply (text or photo) back to the exact user via the exact bot they messaged."""
+    target_uid = target_info["target_user_id"]
+    via_token = target_info["via_token"]
+    via_bot_username = target_info["via_bot_username"]
+
+    text_reply = (admin_msg.get("text") or admin_msg.get("caption") or "").strip()
+    formatted_text = (
+        "💬 <b>Message from Admin Support:</b>\n\n"
+        f"{text_reply}"
+    )
+
+    res = None
+    if admin_msg.get("photo"):
+        photo_id = admin_msg["photo"][-1]["file_id"]
+        if via_token == BOT_CONFIG["master_token"]:
+            res = await tg_async(
+                via_token,
+                "sendPhoto",
+                {"chat_id": target_uid, "photo": photo_id, "caption": formatted_text, "parse_mode": "HTML"},
+            )
+        else:
+            res = await asyncio.to_thread(
+                relay_photo_via_personal_bot_sync,
+                BOT_CONFIG["master_token"],
+                via_token,
+                photo_id,
+                target_uid,
+                formatted_text,
+                None,
+            )
+    elif text_reply:
+        res = await tg_async(
+            via_token,
+            "sendMessage",
+            {"chat_id": target_uid, "text": formatted_text, "parse_mode": "HTML"},
+        )
+
+    if res and res.get("ok"):
+        await tg_async(
+            BOT_CONFIG["master_token"],
+            "sendMessage",
+            {
+                "chat_id": ADMIN_ID,
+                "text": f"✅ <b>Reply delivered to {target_info['user_name']}</b> via @{via_bot_username}!",
+                "parse_mode": "HTML",
+            },
+        )
+        return True
+    return False
 
 
 # =========================================================
@@ -585,6 +774,7 @@ async def handle_personal_bot_deleted(owner_id: int, deleted_token: str, deleted
             USER_BOTS.pop(uid_str, None)
 
     if deleted_bot_id:
+        PERSISTENT_MENU_ANCHORS.pop(f"{deleted_bot_id}:{owner_id}", None)
         for cid in list(GROUP_BOT_MEMBERS.keys()):
             unregister_bot_from_group(cid, deleted_bot_id)
 
@@ -724,17 +914,23 @@ async def subscription_expiry_watchdog():
 
                         st = get_user_state(int(uid_str))
                         p_token = st.get("active_personal_token") or BOT_CONFIG["master_token"]
+                        p_bot_id = st.get("active_personal_bot_id", 0)
 
-                        payload = {
-                            "chat_id": int(uid_str),
-                            "text": (
-                                f"⏳ <b>Subscription Expired!</b>\n\n"
-                                f"🔒 Your <b>{ch_name}</b> plan has ended, so premium content has been locked & cleared."
-                            ),
-                            "parse_mode": "HTML",
-                            "reply_markup": build_personal_bot_bottom_keyboard(int(uid_str)),
-                        }
-                        await tg_async(p_token, "sendMessage", payload)
+                        if p_bot_id:
+                            await ensure_persistent_personal_bottom_menu(p_token, p_bot_id, int(uid_str), force_refresh=True)
+
+                        await tg_async(
+                            p_token,
+                            "sendMessage",
+                            {
+                                "chat_id": int(uid_str),
+                                "text": (
+                                    f"⏳ <b>Subscription Expired!</b>\n\n"
+                                    f"🔒 Your <b>{ch_name}</b> plan has ended, so premium content has been locked & cleared."
+                                ),
+                                "parse_mode": "HTML",
+                            },
+                        )
                 if not subs:
                     USER_SUBSCRIPTIONS.pop(uid_str, None)
             if changed:
@@ -1145,7 +1341,6 @@ def build_main_keyboard(
     is_personal: bool = False,
     owner_id: int = 0,
 ) -> dict:
-    # 1. OWNER of Personal Bot in Private Chat -> [📋 My Plan] [▶️ PLAY VIDEOS] / [➕ Unlock More]
     if is_personal and is_private and user_id == owner_id:
         add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
         return {
@@ -1160,7 +1355,6 @@ def build_main_keyboard(
             ]
         }
 
-    # 2. Non-Owners, Master Bot, or Groups -> standard [iOS WebApp] [Android App] / [Share & Unlock]
     installer_url = get_installer_url(user_id, bot_username)
     if is_private:
         btn1 = {"text": BOT_CONFIG["btn1_name"], "web_app": {"url": BOT_CONFIG["btn1_url"]}}
@@ -1216,8 +1410,8 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
     """
     Persistent Bottom Reply Keyboard for the Personal Bot's Owner:
-    - Places all subscribed Premium Channels + [💎 Premium] side-by-side (2 buttons per row).
-    - Always returns a valid keyboard so the bottom menu bar stays visible on the Personal Bot!
+    - Always stays visible (never hides or closes).
+    - Places subscribed Premium Channels + [💎 Premium] + [📋 My Plan] side-by-side (2 buttons per row).
     """
     active_subs = get_active_user_subscriptions(user_id)
     all_buttons = []
@@ -1248,10 +1442,6 @@ async def send_master_reward_card(
     p_username: str,
     user_msg_id_to_delete: int = 0,
 ):
-    """
-    Displays ONLY ONE clean 'Successfully Unlocked Rewards' card in Master Bot chat
-    with NO bottom keyboard (`remove_keyboard: True`) and NO extra footer text!
-    """
     await clear_previous_private_msgs(
         BOT_CONFIG["master_token"],
         MASTER_BOT_ID,
@@ -1296,12 +1486,6 @@ async def send_master_reward_card(
 
 
 async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: int, user_name: str, bot_username: str):
-    """
-    Displays a detailed Subscription Invoice Card with:
-    - Channel Name, Plan Duration, Plan Amount
-    - Activation Date & Time (IST)
-    - Expiration Date & Time (IST)
-    """
     await clear_previous_private_msgs(token, bot_id, chat_id)
     active_subs = get_active_user_subscriptions(user_id)
     st = get_user_state(user_id)
@@ -1636,7 +1820,6 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 # CONTENT DELIVERY ENGINES (STRICT NON-REPEATING DELIVERY)
 # =========================================================
 async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_username: str):
-    """Triggered ONLY when the owner explicitly taps [▶️ PLAY VIDEOS]."""
     state = get_user_state(user_id)
     pool = FREE_VIDEOS
 
@@ -2283,6 +2466,8 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
         save_db(sync_cloud=True)
 
         await clear_previous_private_msgs(p_token, p_bot_id, uid)
+        if p_bot_id:
+            await ensure_persistent_personal_bottom_menu(p_token, p_bot_id, uid, force_refresh=True)
 
         r_ok = await tg_async(
             p_token,
@@ -2298,7 +2483,6 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
                     f"🎬 <b>Delivering your {ch_name} content now...</b>"
                 ),
                 "parse_mode": "HTML",
-                "reply_markup": build_personal_bot_bottom_keyboard(uid),
             },
         )
         if r_ok.get("ok") and p_bot_id:
@@ -2368,9 +2552,26 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
     if text_in.startswith("/admin") and is_private:
         admin_pending_action.pop(ADMIN_ID, None)
+        ADMIN_ACTIVE_REPLY_TARGET.pop(ADMIN_ID, None)
         await prune_deleted_user_bots()
         t, kb = get_admin_panel()
         await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+        return True
+
+    # 1. Check if Admin is replying via Swipe-to-Reply to a forwarded user chat message
+    reply_to = msg.get("reply_to_message")
+    if is_private and reply_to:
+        replied_id = reply_to.get("message_id")
+        bridge_target = ADMIN_CHAT_BRIDGE.get(replied_id)
+        if bridge_target:
+            await deliver_admin_reply_to_user(bridge_target, msg)
+            return True
+
+    # 2. Check if Admin clicked [💬 Reply to User] button and is sending the reply now
+    active_reply_target = ADMIN_ACTIVE_REPLY_TARGET.get(ADMIN_ID)
+    if is_private and active_reply_target and not pending:
+        ADMIN_ACTIVE_REPLY_TARGET.pop(ADMIN_ID, None)
+        await deliver_admin_reply_to_user(active_reply_target, msg)
         return True
 
     if msg.get("photo") and pending == "edit_upi_qr" and is_private:
@@ -2901,6 +3102,34 @@ async def bot_polling_worker(
                         await handle_admin_payment_decision(token, c_chat_id, c_msg_id, cb_id, cb_data)
                         continue
 
+                    if not is_personal and cb_data.startswith("adm_chat_reply:") and uid == ADMIN_ID:
+                        _, target_uid_str, via_b_user = cb_data.split(":", 2)
+                        target_uid_int = int(target_uid_str)
+                        # Resolve bot token
+                        resolved_tok = BOT_CONFIG["master_token"]
+                        for b_list in USER_BOTS.values():
+                            for b_rec in b_list:
+                                if b_rec.get("username", "").lower() == via_b_user.lower():
+                                    resolved_tok = b_rec["token"]
+                                    break
+                        ADMIN_ACTIVE_REPLY_TARGET[ADMIN_ID] = {
+                            "target_user_id": target_uid_int,
+                            "via_token": resolved_tok,
+                            "via_bot_username": via_b_user,
+                            "user_name": f"User {target_uid_int}",
+                        }
+                        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+                        await tg_async(
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": ADMIN_ID,
+                                "text": f"✍️ <b>Type your reply message for User <code>{target_uid_int}</code> (via @{via_b_user}):</b>",
+                                "parse_mode": "HTML",
+                            },
+                        )
+                        continue
+
                     if is_personal and uid != owner_id:
                         await tg_async(
                             token,
@@ -3055,6 +3284,12 @@ async def bot_polling_worker(
                 first_name = sender.get("first_name", "Friend")
                 text_in = (msg.get("text") or "").strip()
 
+                # Forward any non-command private chat message from users/owners directly to Admin Support!
+                if is_private and uid and uid != ADMIN_ID and not text_in.startswith("/"):
+                    is_menu_btn = text_in in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or text_in.startswith("💎 ")
+                    if not is_menu_btn:
+                        await forward_user_chat_to_admin(token, bot_username, is_personal, msg)
+
                 # OTHER USERS STARTING/MESSAGING SOMEONE'S PERSONAL BOT IN PRIVATE:
                 if is_personal and is_private and uid != owner_id:
                     await send_main_media_reply(
@@ -3140,10 +3375,9 @@ async def bot_polling_worker(
                         continue
 
                     # PERSONAL BOT PRIVATE START (Owner Only):
-                    # Sends Main Media Reply with [📋 My Plan] [▶️ PLAY VIDEOS] / [➕ Unlock More]
-                    # AND keeps the persistent bottom menu visible without auto-sending free videos!
                     if is_personal and is_private and uid == owner_id:
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
+                        await ensure_persistent_personal_bottom_menu(token, bot_id, uid, force_refresh=True)
                         await send_main_media_reply(
                             token,
                             bot_id,
@@ -3157,20 +3391,6 @@ async def bot_polling_worker(
                             st["free_unlocked"] = True
                             st["free_quota"] = BOT_CONFIG["free_video_limit"]
                             save_db(sync_cloud=True)
-
-                        # Attach persistent bottom reply keyboard cleanly
-                        r_menu = await tg_async(
-                            token,
-                            "sendMessage",
-                            {
-                                "chat_id": chat_id,
-                                "text": f"👑 <b>Welcome back, {first_name}!</b>\n<i>Tap '▶️ PLAY VIDEOS' above to watch your free reward videos, or '📋 My Plan' to view your invoice.</i>",
-                                "parse_mode": "HTML",
-                                "reply_markup": build_personal_bot_bottom_keyboard(uid),
-                            },
-                        )
-                        if r_menu.get("ok"):
-                            await track_private_msg(bot_id, chat_id, r_menu["result"]["message_id"])
                         continue
 
                 # In Master Bot private chat, if user already has a personal bot, show ONLY clean Reward Card
@@ -3227,6 +3447,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + INVOICE & ON-DEMAND PLAY ENGINE STARTED")
+    print("RAW MULTI-BOT + PERSISTENT MENU & LIVE SUPPORT BRIDGE")
     print("==========================================================")
     asyncio.run(async_main())
