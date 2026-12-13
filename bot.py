@@ -54,7 +54,7 @@ BOT_CONFIG = {
     "apk_file_id": None,
     "btn3_name": "🔓 Share & Unlock",
     "unlock_url": "https://t.me/+4ZhQCMSJ2jNlOTg1",
-    "free_video_limit": 5,
+    "free_video_limit": 5,       # Batch size per unlock & per Next Video tap (e.g. 5 or 10)
     "premium_batch_limit": 20,
     "upi_id": "ningthibileikol@upi",
     "qr_image_url": "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=upi://pay?pa=ningthibileikol@upi",
@@ -107,7 +107,7 @@ MAX_CACHE_SIZE = 5000
 
 FREE_VIDEOS = []
 USER_BOTS = {}            # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "owner_name": str}]}
-USER_STATES = {}          # {str(owner_user_id): {"free_quota": int, "free_idx": int, "unlocked_groups": [int], ...}}
+USER_STATES = {}          # {str(owner_user_id): {"total_free_unlocked": int, "free_watched_idx": int, "unlocked_groups": [int], ...}}
 USER_SUBSCRIPTIONS = {}   # {str(user_id): {channel_id: {"activated_at": float, "expires_at": float, "plan_label": str, "price": str, "idx": int}}}
 USER_PAYMENT_FLOW = {}    # {str(user_id): {"channel_id": str, "plan_idx": int, "awaiting_proof": bool, "bot_token": str, "qr_msg_id": int}}
 PENDING_PAYMENTS = {}     # {pay_id: {...}}
@@ -216,7 +216,11 @@ def load_db():
 
 
 async def sync_state_to_storage_channel():
-    """Persists all User Bots, Free Reward Quotas, Subscriptions & Content to Storage Channel."""
+    """
+    Saves & pins the full JSON backup (User Bots, Cumulative Unlocked Free Rewards,
+    Subscriptions, Channels, and Media) in the Private Storage Channel so restarts/updates
+    preserve every user's unlocked free reward balance & subscriptions automatically.
+    """
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -299,9 +303,8 @@ async def restore_state_from_storage_channel():
                 apply_loaded_state(parsed)
                 save_db(sync_cloud=False)
                 logger.info(
-                    "CLOUD RESTORE SUCCESS: %d user bots, %d user states & %d subscriptions restored!",
+                    "CLOUD RESTORE SUCCESS: %d user bots & %d subscriptions restored!",
                     sum(len(v) for v in USER_BOTS.values()),
-                    len(USER_STATES),
                     len(USER_SUBSCRIPTIONS),
                 )
             except Exception as err:
@@ -332,16 +335,23 @@ def get_user_state(user_id: int) -> dict:
     if uid_str not in USER_STATES:
         USER_STATES[uid_str] = {
             "has_reward": False,
-            "free_unlocked": False,
-            "free_quota": 0,
-            "free_idx": 0,
-            "unlocked_groups": [],
+            "total_free_unlocked": 0,   # Cumulative free videos unlocked (initial + group adds)
+            "free_watched_idx": 0,      # Current playback cursor inside total_free_unlocked
+            "unlocked_groups": [],      # Group IDs where owner added their personal bot
             "active_personal_bot_id": 0,
             "active_personal_username": "",
             "active_personal_token": "",
             "active_premium_channel": "",
         }
-    return USER_STATES[uid_str]
+    st = USER_STATES[uid_str]
+    # Migrate legacy keys if present
+    if "total_free_unlocked" not in st:
+        st["total_free_unlocked"] = st.pop("free_quota", 0)
+    if "free_watched_idx" not in st:
+        st["free_watched_idx"] = st.pop("free_idx", 0)
+    if "unlocked_groups" not in st:
+        st["unlocked_groups"] = []
+    return st
 
 
 def get_active_user_subscriptions(user_id: int) -> dict:
@@ -584,7 +594,7 @@ async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_
         "sendMessage",
         {
             "chat_id": owner_id,
-            "text": "👑 <b>Personal VIP Control Menu Active</b>\n<i>Use the bottom buttons anytime to open your VIP channels, plans, or support chat:</i>",
+            "text": "👑 <b>Personal VIP Control Menu Active</b>\n<i>Use the bottom buttons anytime to open your rewards, VIP channels, or plans:</i>",
             "parse_mode": "HTML",
             "reply_markup": build_personal_bot_bottom_keyboard(owner_id),
         },
@@ -765,8 +775,8 @@ async def handle_personal_bot_deleted(owner_id: int, deleted_token: str, deleted
     st = get_user_state(owner_id)
     if st.get("active_personal_token") == deleted_token or not USER_BOTS.get(uid_str):
         st["has_reward"] = False
-        st["free_unlocked"] = False
-        st["free_quota"] = 0
+        st["total_free_unlocked"] = 0
+        st["free_watched_idx"] = 0
         st["unlocked_groups"] = []
         st["active_personal_bot_id"] = 0
         st["active_personal_username"] = ""
@@ -982,342 +992,13 @@ async def send_managed_bot_prompt(
 
 
 # =========================================================
-# FUTURISTIC GLASSMORPHISM INSTALLER WEB SERVER
-# =========================================================
-web_app = Flask(__name__)
-
-INSTALLER_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Ningthibi Leikol App — Official Installer</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <style>
-        :root {
-            --bg-dark: #090b10;
-            --card-bg: rgba(20, 25, 38, 0.88);
-            --accent: #6366f1;
-            --accent-glow: rgba(99, 102, 241, 0.45);
-            --success: #10b981;
-            --success-glow: rgba(16, 185, 129, 0.45);
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-        }
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-        body {
-            background: radial-gradient(circle at top, #171e31 0%, var(--bg-dark) 75%);
-            color: var(--text-main);
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 18px;
-        }
-        .container {
-            width: 100%;
-            max-width: 410px;
-            background: var(--card-bg);
-            backdrop-filter: blur(20px);
-            -webkit-backdrop-filter: blur(20px);
-            border: 1px solid rgba(255, 255, 255, 0.09);
-            border-radius: 26px;
-            padding: 28px 22px;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.75);
-            text-align: center;
-        }
-        .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: rgba(16, 185, 129, 0.14);
-            color: #34d399;
-            border: 1px solid rgba(16, 185, 129, 0.3);
-            padding: 5px 12px;
-            border-radius: 999px;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            text-transform: uppercase;
-            margin-bottom: 18px;
-        }
-        .app-icon {
-            width: 82px;
-            height: 82px;
-            margin: 0 auto 16px;
-            border-radius: 22px;
-            background: linear-gradient(135deg, #6366f1, #ec4899);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 38px;
-            box-shadow: 0 12px 28px var(--accent-glow);
-        }
-        h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.3px; margin-bottom: 4px; }
-        .subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 20px; }
-        .meta-grid {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 8px;
-            background: rgba(15, 23, 42, 0.6);
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-radius: 16px;
-            padding: 12px 8px;
-            margin-bottom: 22px;
-        }
-        .meta-item span { display: block; font-size: 11px; color: var(--text-muted); }
-        .meta-item strong { font-size: 13px; color: #e2e8f0; margin-top: 2px; display: block; }
-        .progress-wrapper { margin-bottom: 20px; text-align: left; }
-        .progress-header { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #cbd5e1; }
-        .progress-track {
-            width: 100%;
-            height: 10px;
-            background: rgba(255, 255, 255, 0.08);
-            border-radius: 999px;
-            overflow: hidden;
-        }
-        .progress-bar {
-            width: 0%;
-            height: 100%;
-            background: linear-gradient(90deg, #6366f1, #38bdf8, #10b981);
-            border-radius: 999px;
-            transition: width 0.25s ease;
-        }
-        .btn {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-            width: 100%;
-            padding: 15px 18px;
-            border-radius: 16px;
-            border: none;
-            font-size: 15px;
-            font-weight: 700;
-            cursor: pointer;
-            text-decoration: none;
-            transition: transform 0.15s ease, box-shadow 0.2s ease;
-        }
-        .btn:active { transform: scale(0.97); }
-        .btn-primary {
-            background: linear-gradient(135deg, #6366f1, #4f46e5);
-            color: #fff;
-            box-shadow: 0 10px 25px var(--accent-glow);
-        }
-        .btn-install {
-            display: none;
-            background: linear-gradient(135deg, #10b981, #059669);
-            color: #fff;
-            box-shadow: 0 10px 25px var(--success-glow);
-            animation: pulse 1.8s infinite;
-        }
-        @keyframes pulse {
-            0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
-            70% { box-shadow: 0 0 0 12px rgba(16, 185, 129, 0); }
-            100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-        }
-        .steps-box {
-            display: none;
-            margin-top: 18px;
-            background: rgba(16, 185, 129, 0.08);
-            border: 1px solid rgba(16, 185, 129, 0.25);
-            border-radius: 16px;
-            padding: 14px;
-            text-align: left;
-            font-size: 12.5px;
-            line-height: 1.55;
-            color: #d1fae5;
-        }
-        .steps-box strong { color: #6ee7b7; display: block; margin-bottom: 4px; font-size: 13px; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="badge">✔ VERIFIED OFFICIAL RELEASE</div>
-        <div class="app-icon">👑</div>
-        <h1>Ningthibi Leikol</h1>
-        <p class="subtitle">Manipur New Local Special • Fast & Ad-Free App</p>
-
-        <div class="meta-grid">
-            <div class="meta-item"><span>Version</span><strong>v3.2 Pro</strong></div>
-            <div class="meta-item"><span>Platform</span><strong>Android APK</strong></div>
-            <div class="meta-item"><span>License</span><strong>100% Free</strong></div>
-        </div>
-
-        <div class="progress-wrapper">
-            <div class="progress-header">
-                <span id="statusText">Preparing secure package...</span>
-                <span id="percentText">0%</span>
-            </div>
-            <div class="progress-track">
-                <div class="progress-bar" id="progressBar"></div>
-            </div>
-        </div>
-
-        <button type="button" id="downloadingBtn" class="btn btn-primary">
-            ⏳ Downloading Package...
-        </button>
-
-        <button type="button" id="installNowBtn" class="btn btn-install" onclick="finishAndInstall()">
-            📲 Install App Now (v3.2)
-        </button>
-
-        <div class="steps-box" id="installSteps">
-            <strong>✅ Ready! How to Install on Device:</strong>
-            1. Tap <b>Install App Now (v3.2)</b> above.<br>
-            2. The APK file is pushed directly to your <b>Telegram Chat</b> (No extra browser needed).<br>
-            3. Tap the APK file in chat & press <b>Install</b>!
-        </div>
-    </div>
-
-    <script>
-        const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-        let userId = "{{ uid }}";
-        const targetBot = "{{ bot_username }}";
-
-        if (tg) {
-            tg.ready();
-            tg.expand();
-            if (tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-                userId = tg.initDataUnsafe.user.id;
-            }
-        }
-
-        const apkUrl = "{{ apk_url }}";
-        const progressBar = document.getElementById("progressBar");
-        const percentText = document.getElementById("percentText");
-        const statusText = document.getElementById("statusText");
-        const downloadingBtn = document.getElementById("downloadingBtn");
-        const installNowBtn = document.getElementById("installNowBtn");
-        const installSteps = document.getElementById("installSteps");
-
-        let apkSent = false;
-
-        function pushApkToTelegram() {
-            if (!userId || apkSent) return;
-            apkSent = true;
-            fetch("/api/send-apk", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ user_id: userId, bot_username: targetBot })
-            }).catch(() => {});
-        }
-
-        function finishAndInstall() {
-            pushApkToTelegram();
-            if (tg && targetBot) {
-                tg.openTelegramLink("https://t.me/" + targetBot);
-                setTimeout(() => tg.close(), 300);
-            } else if (targetBot) {
-                window.location.href = "https://t.me/" + targetBot + "?start=install";
-            } else {
-                window.location.href = apkUrl;
-            }
-        }
-
-        let progress = 0;
-        const timer = setInterval(() => {
-            progress += Math.floor(Math.random() * 15) + 10;
-            if (progress >= 60 && !apkSent) {
-                pushApkToTelegram();
-            }
-            if (progress >= 100) {
-                progress = 100;
-                clearInterval(timer);
-
-                progressBar.style.width = "100%";
-                percentText.innerText = "100%";
-                statusText.innerText = "Ready to Install!";
-
-                downloadingBtn.style.display = "none";
-                installNowBtn.style.display = "flex";
-                installSteps.style.display = "block";
-            } else {
-                progressBar.style.width = progress + "%";
-                percentText.innerText = progress + "%";
-                if (progress > 40) statusText.innerText = "Transferring NingthibiLeikol.apk...";
-            }
-        }, 200);
-    </script>
-</body>
-</html>
-"""
-
-
-@web_app.route("/")
-def home():
-    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)}"
-
-
-@web_app.route("/install")
-def install_page():
-    uid = request.args.get("uid", "")
-    b_user = request.args.get("bot", MASTER_BOT_USERNAME)
-    return render_template_string(
-        INSTALLER_HTML,
-        apk_url=BOT_CONFIG["apk_url"],
-        bot_username=b_user,
-        uid=uid,
-    )
-
-
-@web_app.route("/api/send-apk", methods=["POST"])
-def api_send_apk():
-    data = request.get_json(silent=True) or {}
-    user_id = data.get("user_id")
-    bot_username = data.get("bot_username", MASTER_BOT_USERNAME)
-    if not user_id:
-        return jsonify({"ok": False, "error": "Missing user_id"}), 400
-
-    token_to_use = BOT_CONFIG["master_token"]
-    for uid_bots in USER_BOTS.values():
-        for b in uid_bots:
-            if b["username"].lower() == str(bot_username).lower():
-                token_to_use = b["token"]
-                break
-
-    doc_source = (
-        BOT_CONFIG["apk_file_id"]
-        if (token_to_use == BOT_CONFIG["master_token"] and BOT_CONFIG["apk_file_id"])
-        else BOT_CONFIG["apk_url"]
-    )
-    caption = (
-        "✅ <b>Ningthibi Leikol App (v3.2 Pro)</b>\n\n"
-        "📲 <b>Tap the APK file above & press Install!</b>\n"
-        "<i>(Direct device installation — no extra browser required)</i>"
-    )
-
-    res = tg_call(
-        token_to_use,
-        "sendDocument",
-        {
-            "chat_id": int(user_id),
-            "document": doc_source,
-            "caption": caption,
-            "parse_mode": "HTML",
-        },
-    )
-    if res.get("ok") and token_to_use == BOT_CONFIG["master_token"] and not BOT_CONFIG["apk_file_id"]:
-        doc_id = res.get("result", {}).get("document", {}).get("file_id")
-        if doc_id:
-            BOT_CONFIG["apk_file_id"] = doc_id
-            save_db(sync_cloud=True)
-
-    return jsonify({"ok": res.get("ok", False)})
-
-
-def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    web_app.run(host="0.0.0.0", port=port)
-
-
-# =========================================================
 # BUTTON, KEYBOARD & PREMIUM STORE BUILDERS
 # =========================================================
+ANDROID_STORE_URL = "https://appteka.store/app/0bar348335"
+
+
 def get_android_app_url() -> str:
-    """Direct Appteka store link for Android App / Download App buttons."""
-    return BOT_CONFIG.get("apk_url") or "https://appteka.store/app/0bar348335"
+    return BOT_CONFIG.get("apk_url") or ANDROID_STORE_URL
 
 
 def build_main_keyboard(
@@ -1359,22 +1040,22 @@ def build_main_keyboard(
     return {"inline_keyboard": [[btn1, btn2], [btn3]]}
 
 
-def build_free_video_card_keyboard(user_id: int, bot_username: str, has_more_free: bool = False) -> dict:
+def build_free_video_card_keyboard(user_id: int, bot_username: str, has_more_free: bool = True) -> dict:
     """
-    Attached to EVERY Free Reward video & Free Reward card:
-      - Row 1: [🌐 iOS WebApp] | [📲 Android App] (https://appteka.store/app/0bar348335)
-      - Row 2: [⏭ Next Video] (while unlocked quota remains) OR [➕ Unlock More] (on last video / 0 quota) | [💎 Premium]
+    Attached to Free Reward videos & cards:
+      - Row 1: [🌐 iOS WebApp] | [📲 Android App] (opens https://appteka.store/app/0bar348335)
+      - Row 2: [⏭ Next Video] (while user still has unlocked free videos left) OR [➕ Unlock More] (on last unlocked video!) | [💎 Premium]
       - Row 3: [🔙 Back]
     """
     android_url = get_android_app_url()
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
 
     if has_more_free:
-        primary_action_btn = {"text": "⏭ Next Video", "callback_data": "play_free_videos"}
+        action_btn = {"text": "⏭ Next Video", "callback_data": "next_free_videos"}
     else:
-        primary_action_btn = {"text": "➕ Unlock More", "url": add_group_url}
+        action_btn = {"text": "➕ Unlock More", "url": add_group_url}
 
-    row2 = [primary_action_btn]
+    row2 = [action_btn]
     if BOT_CONFIG.get("premium_enabled", True):
         row2.append({"text": "💎 Premium", "callback_data": "open_premium_store"})
 
@@ -1407,8 +1088,12 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
 
 
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
+    """
+    Persistent Bottom Reply Keyboard for Personal Bot Owner:
+    - Includes [🎁 My Reward], active subscribed Premium Channels, [💎 Premium], and [📋 My Plan] (2 per row).
+    """
     active_subs = get_active_user_subscriptions(user_id)
-    all_buttons = []
+    all_buttons = [{"text": "🎁 My Reward"}]
 
     for cid in active_subs:
         ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
@@ -1444,15 +1129,15 @@ async def send_master_reward_card(
     )
 
     st = get_user_state(chat_id)
+    total_unlocked = st.get("total_free_unlocked", BOT_CONFIG["free_video_limit"])
     personal_bot_url = f"https://t.me/{p_username}?start=unlocked"
     add_group_url = f"https://t.me/{p_username}?startgroup=unlock"
     join_unlock_url = BOT_CONFIG["unlock_url"]
-    vid_count = st.get("free_quota", BOT_CONFIG["free_video_limit"])
 
     text = (
         f"🎉 <b>Successfully Unlocked Rewards, {first_name}!</b>\n\n"
         f"✅ <b>Verified Personal Bot:</b> @{p_username}\n"
-        f"🎁 <b>Reward Status:</b> Unlocked (<b>{vid_count} Videos</b> Ready)\n\n"
+        f"🎁 <b>Total Free Videos Unlocked:</b> <b>{total_unlocked} Videos</b>\n\n"
         "👇 <b>Tap 'Join Unlock' to join the channel, 'Unlock Access' to open your personal bot, or 'Unlock More' to add it to groups:</b>"
     )
 
@@ -1485,13 +1170,16 @@ async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: i
     await clear_previous_private_msgs(token, bot_id, chat_id)
     active_subs = get_active_user_subscriptions(user_id)
     st = get_user_state(user_id)
-    grp_count = len(st.get("unlocked_groups", []))
+
+    total_free = st.get("total_free_unlocked", 0)
+    watched_free = st.get("free_watched_idx", 0)
+    groups_cnt = len(st.get("unlocked_groups", []))
 
     lines = [
         "🧾 <b>SUBSCRIPTION & REWARD INVOICE</b>\n",
         f"👤 <b>Member:</b> {user_name} (<code>{user_id}</code>)",
         f"🤖 <b>Personal Bot:</b> @{bot_username}",
-        f"🎁 <b>Unlocked Free Videos Remaining:</b> <code>{st.get('free_quota', 0)}</code> (Groups Added: <code>{grp_count}</code>)\n",
+        f"🎁 <b>Total Free Videos Unlocked:</b> <code>{total_free}</code> (Watched: <code>{watched_free}/{total_free}</code> | Groups Added: <code>{groups_cnt}</code>)\n",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
 
@@ -1729,7 +1417,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
     has_doc = bool(msg.get("document"))
     utr_text = (msg.get("text") or msg.get("caption") or "").strip()
 
-    if utr_text.startswith("/") or utr_text in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or utr_text.startswith("💎 "):
+    if utr_text.startswith("/") or utr_text in ("🎁 My Reward", "📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or utr_text.startswith("💎 "):
         if not (has_photo or has_doc):
             return False
 
@@ -1830,20 +1518,30 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# CONTENT DELIVERY ENGINES (CUMULATIVE BATCH + NEXT -> UNLOCK MORE)
+# CONTENT DELIVERY ENGINES (CUMULATIVE UNLOCK + BATCH NEXT)
 # =========================================================
-async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_username: str):
+async def deliver_free_reward_videos(
+    personal_token: str,
+    user_id: int,
+    bot_username: str,
+    restart_from_zero: bool = False,
+):
     """
-    Delivers 1 batch (`free_video_limit`, e.g. 5 or 10) at a time from the user's accumulated
-    `free_quota` (e.g. 50/100 videos unlocked from 5/10 groups).
-    - While `free_quota > 0` after this batch: shows [⏭ Next Video] button.
-    - When `free_quota == 0` (last video): replaces [⏭ Next Video] with [➕ Unlock More] button!
+    Delivers unlocked Free Reward videos in batches of `free_video_limit` (e.g. 5 or 10).
+    - While `free_watched_idx < total_free_unlocked`, shows [⏭ Next Video] on cards.
+    - When `free_watched_idx >= total_free_unlocked`, shows [➕ Unlock More] on the last video!
+    - User can replay their unlocked total anytime via `🎁 My Reward` or `▶️ PLAY VIDEOS`.
     """
     state = get_user_state(user_id)
     pool = FREE_VIDEOS
 
     me_p = await tg_async(personal_token, "getMe")
     p_bot_id = me_p["result"]["id"] if me_p.get("ok") else 0
+
+    total_unlocked = state.get("total_free_unlocked", 0)
+    if total_unlocked <= 0:
+        total_unlocked = BOT_CONFIG["free_video_limit"]
+        state["total_free_unlocked"] = total_unlocked
 
     if not pool:
         r = await tg_async(
@@ -1852,8 +1550,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
             {
                 "chat_id": user_id,
                 "text": (
-                    "🎬 <b>Free Reward Videos</b>\n"
-                    f"🎁 <b>Your Unlocked Balance:</b> <code>{state.get('free_quota', 0)}</code> Videos\n"
+                    f"🎁 <b>My Free Rewards ({total_unlocked} Videos Unlocked)</b>\n"
                     "<i>(Videos will appear here as soon as Admin uploads them!)</i>"
                 ),
                 "parse_mode": "HTML",
@@ -1864,48 +1561,30 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
             await track_private_msg(p_bot_id, user_id, r["result"]["message_id"])
         return
 
-    quota = state.get("free_quota", 0)
-    if quota <= 0:
-        state["free_unlocked"] = False
-        save_db(sync_cloud=True)
-        r = await tg_async(
-            personal_token,
-            "sendMessage",
-            {
-                "chat_id": user_id,
-                "text": (
-                    "🔒 <b>Free Video Limit Reached!</b>\n\n"
-                    "You have watched all your unlocked free reward videos.\n"
-                    "👉 <b>Tap '➕ Unlock More' and add your bot to groups</b> to unlock more!"
-                ),
-                "parse_mode": "HTML",
-                "reply_markup": build_free_video_card_keyboard(user_id, bot_username, has_more_free=False),
-            },
-        )
-        if r.get("ok") and p_bot_id:
-            await track_private_msg(p_bot_id, user_id, r["result"]["message_id"])
-        return
+    if restart_from_zero or state.get("free_watched_idx", 0) >= total_unlocked:
+        # Wrap around from #1 so user can always access their unlocked videos anytime!
+        state["free_watched_idx"] = 0
 
-    batch_size = BOT_CONFIG.get("free_video_limit", 5)
-    to_send_now = min(quota, batch_size)
+    start_idx = state.get("free_watched_idx", 0)
+    remaining_unlocked = total_unlocked - start_idx
+    batch_size = BOT_CONFIG["free_video_limit"]
+    to_send = min(batch_size, remaining_unlocked)
+
     sent_count = 0
-
-    for step in range(to_send_now):
-        vid_item = pool[state["free_idx"] % len(pool)]
-        state["free_idx"] += 1
-        state["free_quota"] = max(0, state["free_quota"] - 1)
+    for step in range(to_send):
+        current_pos = state["free_watched_idx"] + 1  # 1-based index out of total_unlocked
+        vid_item = pool[state["free_watched_idx"] % len(pool)]
+        state["free_watched_idx"] += 1
         sent_count += 1
-        remaining_after = state["free_quota"]
 
-        # Show [⏭ Next Video] if more unlocked quota remains; otherwise show [➕ Unlock More] on the last video!
-        has_more_left = remaining_after > 0
-        video_kb = build_free_video_card_keyboard(user_id, bot_username, has_more_free=has_more_left)
+        is_still_more = state["free_watched_idx"] < total_unlocked
+        video_kb = build_free_video_card_keyboard(user_id, bot_username, has_more_free=is_still_more)
 
         custom_cap = (vid_item.get("caption") or "").strip()
         video_caption = (
             f"{custom_cap}\n\n" if custom_cap else ""
         ) + (
-            f"🎬 <b>Free Reward Video #{sent_count}/{to_send_now}</b> (Remaining Unlocked: <code>{remaining_after}</code>)\n\n"
+            f"🎬 <b>Free Reward Video #{current_pos} / {total_unlocked}</b>\n\n"
             "✨ <b>Watch unlimited videos in one place!</b>\n"
             "👇 <i>Tap iOS WebApp or Android App below:</i>"
         )
@@ -1948,32 +1627,7 @@ async def deliver_free_reward_videos(personal_token: str, user_id: int, bot_user
 
         await asyncio.sleep(0.35)
 
-    remaining_total = state.get("free_quota", 0)
-    state["free_unlocked"] = remaining_total > 0
     save_db(sync_cloud=True)
-
-    has_more_final = remaining_total > 0
-    summary_text = (
-        f"✅ <b>Delivered {sent_count} Free Video{'s' if sent_count != 1 else ''}!</b>\n"
-        f"🎁 <b>Remaining Unlocked Videos:</b> <code>{remaining_total}</code>\n"
-        + (
-            "👇 <i>Tap '⏭ Next Video' below to watch your next batch!</i>"
-            if has_more_final
-            else "🔒 <i>All unlocked videos watched! Tap '➕ Unlock More' to add your bot to groups & unlock more.</i>"
-        )
-    )
-    r_done = await tg_async(
-        personal_token,
-        "sendMessage",
-        {
-            "chat_id": user_id,
-            "text": summary_text,
-            "parse_mode": "HTML",
-            "reply_markup": build_free_video_card_keyboard(user_id, bot_username, has_more_free=has_more_final),
-        },
-    )
-    if r_done.get("ok") and p_bot_id:
-        await track_private_msg(p_bot_id, user_id, r_done["result"]["message_id"])
 
 
 async def deliver_premium_channel_videos(
@@ -2156,8 +1810,8 @@ async def prune_deleted_user_bots():
                 RUNNING_TOKENS.discard(b["token"])
                 st = get_user_state(int(uid_str))
                 st["has_reward"] = False
-                st["free_unlocked"] = False
-                st["free_quota"] = 0
+                st["total_free_unlocked"] = 0
+                st["free_watched_idx"] = 0
                 st["unlocked_groups"] = []
                 st["active_personal_bot_id"] = 0
                 st["active_personal_username"] = ""
@@ -2185,7 +1839,7 @@ def get_admin_panel():
         f"📡 <b>Bot Status:</b> {status_icon}\n"
         f"💎 <b>Premium System:</b> {prem_icon}\n"
         f"🤖 <b>Active User Personal Bots:</b> <code>{total_user_bots}</code>\n"
-        f"🎬 <b>Free Videos Pool:</b> <code>{len(FREE_VIDEOS)}</code> (Batch/Group: <code>{BOT_CONFIG['free_video_limit']}</code>)\n"
+        f"🎬 <b>Free Videos Pool:</b> <code>{len(FREE_VIDEOS)}</code> (Unlock Batch: <code>{BOT_CONFIG['free_video_limit']}</code>)\n"
         f"💎 <b>Premium Channels:</b> <code>{len(PREMIUM_CHANNELS)}</code> (Total Items: <code>{total_prem_vids}</code>)\n"
         f"🏦 <b>UPI ID:</b> <code>{BOT_CONFIG['upi_id']}</code>\n\n"
         "👇 <b>Tap any button below to view current value & manage:</b>"
@@ -2200,7 +1854,7 @@ def get_admin_panel():
             ],
             [
                 {"text": "🎥 Edit Video URL", "callback_data": "adm:edit_video"},
-                {"text": "📦 Edit APK / Upload", "callback_data": "adm:edit_apk"},
+                {"text": "📦 Edit App URL / APK", "callback_data": "adm:edit_apk"},
             ],
             [
                 {"text": "🔘 Edit Btn 1 (iOS WebApp)", "callback_data": "adm:edit_btn1"},
@@ -2402,13 +2056,12 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         lines = ["🤖 <b>ACTIVE USERS PERSONAL BOTS & TOKENS:</b>\n"]
         count = 0
         for uid, bots in USER_BOTS.items():
-            st_u = get_user_state(int(uid))
+            st = get_user_state(int(uid))
             for b in bots:
                 count += 1
                 lines.append(
                     f"<b>{count}. Owner User ID:</b> <code>{uid}</code>\n"
-                    f"   • <b>Bot:</b> @{b['username']}\n"
-                    f"   • <b>Unlocked Free Quota:</b> <code>{st_u.get('free_quota', 0)}</code>\n"
+                    f"   • <b>Bot:</b> @{b['username']} (Free Unlocked: <code>{st.get('total_free_unlocked', 0)}</code>)\n"
                     f"   • <b>Token:</b> <code>{b['token']}</code>\n"
                 )
         await tg_async(
@@ -2428,7 +2081,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         "edit_caption": f"📝 <b>CURRENT REPLY MESSAGE:</b>\n<blockquote>{BOT_CONFIG['caption_text']}</blockquote>\n\n✍️ <b>Send new Reply Message text (use <code>{{mention}}</code> for user name):</b>",
         "edit_image": f"🖼 <b>CURRENT IMAGE URL:</b>\n<code>{BOT_CONFIG['image_url']}</code>\n\n✍️ <b>Send new Image URL:</b>",
         "edit_video": f"🎥 <b>CURRENT VIDEO URL:</b>\n<code>{BOT_CONFIG['video_url']}</code>\n\n✍️ <b>Send new Video URL:</b>",
-        "edit_apk": f"📦 <b>CURRENT ANDROID APP URL:</b>\n<code>{BOT_CONFIG['apk_url']}</code>\n\n✍️ <b>Send new Android App URL OR send/forward your .apk file directly:</b>",
+        "edit_apk": f"📦 <b>CURRENT ANDROID APP URL:</b>\n<code>{BOT_CONFIG['apk_url']}</code>\n\n✍️ <b>Send new Android App Store / Download URL:</b>",
         "edit_btn1": f"🔘 <b>CURRENT BUTTON 1:</b>\n<code>{BOT_CONFIG['btn1_name']} | {BOT_CONFIG['btn1_url']}</code>\n\n✍️ <b>Send new Name | URL:</b>",
         "edit_btn2": f"🔘 <b>CURRENT BUTTON 2:</b>\n<code>{BOT_CONFIG['btn2_name']}</code>\n\n✍️ <b>Send new Button 2 Name:</b>",
         "edit_btn3": f"🔘 <b>CURRENT BUTTON 3:</b>\n<code>{BOT_CONFIG['btn3_name']} | {BOT_CONFIG['unlock_url']}</code>\n\n✍️ <b>Send new Name | URL:</b>",
@@ -2440,7 +2093,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
             "✍️ <b>Send your new UPI ID (e.g. <code>name@okicici</code>) OR send your Payment QR Code photo directly!</b>"
         ),
         "upload_free": f"🎬 <b>FREE REWARD VIDEOS POOL (Current: {len(FREE_VIDEOS)})</b>\n\n📤 <b>Send or forward videos now!</b> (All videos are also copied to your Storage Channel. Send <code>clear</code> to reset)",
-        "edit_limits": f"🔢 <b>CURRENT BATCH LIMITS:</b>\nFree Batch (per group/unlock): <code>{BOT_CONFIG['free_video_limit']}</code> | Premium Batch: <code>{BOT_CONFIG['premium_batch_limit']}</code>\n\n✍️ <b>Send new limits as <code>Free | Premium</code> (e.g. <code>5 | 20</code> or <code>10 | 20</code>):</b>",
+        "edit_limits": f"🔢 <b>CURRENT BATCH LIMITS:</b>\nFree Unlock Batch (per group & per Next): <code>{BOT_CONFIG['free_video_limit']}</code> | Premium Batch: <code>{BOT_CONFIG['premium_batch_limit']}</code>\n\n✍️ <b>Send new limits as <code>Free | Premium</code> (e.g. <code>5 | 20</code> or <code>10 | 20</code>):</b>",
         "edit_channel": f"📢 <b>CURRENT STORAGE CHANNEL ID:</b>\n<code>{BOT_CONFIG['storage_channel_id'] or 'Not Set'}</code>\n\n✍️ <b>Send Private Channel ID (e.g. <code>-1006008169219</code>):</b>",
         "add_pbot": (
             "➕ <b>RESTORE / START A PERSONAL BOT TOKEN:</b>\n\n"
@@ -2828,6 +2481,8 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
             st = get_user_state(target_owner_id)
             st["has_reward"] = True
+            if st.get("total_free_unlocked", 0) <= 0:
+                st["total_free_unlocked"] = BOT_CONFIG["free_video_limit"]
             st["active_personal_bot_id"] = b_id
             st["active_personal_username"] = b_user
             st["active_personal_token"] = p_tok
@@ -2843,7 +2498,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
                     "text": (
                         f"✅ <b>Restored Personal Bot @{b_user}!</b>\n"
                         f"👤 <b>Linked Owner ID:</b> <code>{target_owner_id}</code>\n"
-                        f"💎 <b>Free Quota Restored:</b> <code>{st.get('free_quota', 0)}</code>\n"
+                        f"🎁 <b>Unlocked Free Videos Restored:</b> <code>{st['total_free_unlocked']}</code>\n"
                         f"💎 <b>Active Subscriptions Restored:</b> <code>{active_subs_cnt}</code>\n"
                         "<i>All rewards & subscriptions for this owner are active immediately!</i>"
                     ),
@@ -3035,9 +2690,9 @@ async def process_managed_bot_creation(update_obj: dict):
     }
     USER_BOTS[str(user_id)] = [bot_rec]
     st["has_reward"] = True
-    st["free_unlocked"] = True
-    # Initial unlock grants Admin's configured free_video_limit (5 or 10)
-    st["free_quota"] = st.get("free_quota", 0) + BOT_CONFIG["free_video_limit"]
+    # Initial unlock upon Personal Bot creation = Admin's free_video_limit (e.g. 5 or 10)
+    if st.get("total_free_unlocked", 0) <= 0:
+        st["total_free_unlocked"] = BOT_CONFIG["free_video_limit"]
     st["active_personal_bot_id"] = new_bot_id
     st["active_personal_username"] = actual_username
     st["active_personal_token"] = new_token
@@ -3185,10 +2840,10 @@ async def bot_polling_worker(
                         await send_managed_bot_prompt(token, uid, first_name)
                     elif cb_data == "my_plan_invoice" and c_chat_id and uid:
                         await send_my_plan_invoice(token, bot_id, c_chat_id, uid, first_name, bot_username)
-                    elif cb_data == "play_free_videos" and c_chat_id and uid:
+                    elif cb_data in ("play_free_videos", "next_free_videos") and c_chat_id and uid:
                         USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, c_chat_id)
-                        await deliver_free_reward_videos(token, uid, bot_username)
+                        await deliver_free_reward_videos(token, uid, bot_username, restart_from_zero=False)
                     elif cb_data == "back_to_main_reward" and c_chat_id and uid:
                         USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await clear_user_premium_videos(uid)
@@ -3257,19 +2912,20 @@ async def bot_polling_worker(
                         if old_st in ("left", "kicked") and new_st in ("member", "administrator"):
                             register_bot_in_group(chat_id, bot_id, is_personal=is_personal)
 
-                            # Accumulate free_quota (+5 or +10 per group added) so 5/10 groups = 50/100 videos!
+                            # Accumulate unlocked free videos (+free_video_limit per group!)
                             if is_personal and adder.get("id") == owner_id:
                                 adder_name = adder.get("first_name", "Friend")
                                 st = get_user_state(owner_id)
-                                bonus = BOT_CONFIG["free_video_limit"]
-                                st["free_unlocked"] = True
-                                st["free_quota"] = st.get("free_quota", 0) + bonus
+                                unlocked_groups = st.setdefault("unlocked_groups", [])
+                                batch_add = BOT_CONFIG["free_video_limit"]
 
-                                unlocked_grps = st.setdefault("unlocked_groups", [])
-                                if chat_id not in unlocked_grps:
-                                    unlocked_grps.append(chat_id)
+                                if chat_id not in unlocked_groups:
+                                    unlocked_groups.append(chat_id)
+                                    st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
+                                else:
+                                    # Even if re-added, add batch reward so user progress is never blocked
+                                    st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
 
-                                # Immediately sync updated quota to Cloud Storage Channel!
                                 save_db(sync_cloud=True)
 
                                 r_g = await tg_async(
@@ -3279,8 +2935,8 @@ async def bot_polling_worker(
                                         "chat_id": owner_id,
                                         "text": (
                                             f"🎉 <b>Congratulations {adder_name}!</b>\n\n"
-                                            f"✅ Added to group! <b>+{bonus} Free Videos</b> added to your account.\n"
-                                            f"🎁 <b>Total Unlocked Free Videos:</b> <code>{st['free_quota']}</code>\n\n"
+                                            f"✅ +{batch_add} Free Videos Unlocked!\n"
+                                            f"🎁 <b>Total Unlocked Free Videos:</b> <b>{st['total_free_unlocked']} Videos</b>\n"
                                             "👇 <b>Tap '▶️ PLAY VIDEOS' below to watch now:</b>"
                                         ),
                                         "parse_mode": "HTML",
@@ -3329,7 +2985,7 @@ async def bot_polling_worker(
 
                 # 2. Otherwise, forward any non-command private chat message to Admin Support Chat!
                 if is_private and uid and uid != ADMIN_ID and not text_in.startswith("/"):
-                    is_menu_btn = text_in in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or text_in.startswith("💎 ")
+                    is_menu_btn = text_in in ("🎁 My Reward", "📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or text_in.startswith("💎 ")
                     if not is_menu_btn:
                         await forward_user_chat_to_admin(token, bot_username, is_personal, msg)
 
@@ -3347,6 +3003,13 @@ async def bot_polling_worker(
 
                 # 4. Handle Personal Bot Bottom Menu Buttons (Owner Only):
                 if is_personal and is_private and uid == owner_id and text_in:
+                    if text_in == "🎁 My Reward":
+                        USER_PAYMENT_FLOW.pop(str(chat_id), None)
+                        await clear_user_premium_videos(uid)
+                        await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
+                        await deliver_free_reward_videos(token, uid, bot_username, restart_from_zero=False)
+                        continue
+
                     if text_in == "📋 My Plan":
                         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
                         await send_my_plan_invoice(token, bot_id, chat_id, uid, first_name, bot_username)
@@ -3380,7 +3043,7 @@ async def bot_polling_worker(
                         doc_source = (
                             BOT_CONFIG["apk_file_id"]
                             if (not is_personal and BOT_CONFIG["apk_file_id"])
-                            else BOT_CONFIG["apk_url"]
+                            else get_android_app_url()
                         )
                         sent = await tg_async(
                             token,
@@ -3419,6 +3082,10 @@ async def bot_polling_worker(
                         USER_PAYMENT_FLOW.pop(str(chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                         await ensure_persistent_personal_bottom_menu(token, bot_id, uid, force_refresh=True)
+                        st = get_user_state(uid)
+                        if st.get("total_free_unlocked", 0) <= 0:
+                            st["total_free_unlocked"] = BOT_CONFIG["free_video_limit"]
+                            save_db(sync_cloud=True)
                         await send_main_media_reply(
                             token,
                             bot_id,
@@ -3427,13 +3094,6 @@ async def bot_polling_worker(
                             is_personal=True,
                             owner_id=owner_id,
                         )
-                        # Preserve any accumulated free_quota from previous sessions / cloud backup!
-                        st = get_user_state(uid)
-                        if not st.get("has_reward"):
-                            st["has_reward"] = True
-                            st["free_unlocked"] = True
-                            st["free_quota"] = BOT_CONFIG["free_video_limit"]
-                            save_db(sync_cloud=True)
                         continue
 
                 # In Master Bot private chat, if user already has a personal bot, show ONLY clean Reward Card
@@ -3490,6 +3150,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + CUMULATIVE QUOTA & CLOUD BACKUP STARTED")
+    print("RAW MULTI-BOT + CUMULATIVE REWARDS & MY REWARD MENU LIVE")
     print("==========================================================")
     asyncio.run(async_main())
