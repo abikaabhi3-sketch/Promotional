@@ -910,6 +910,9 @@ async def subscription_expiry_watchdog():
                                     f"🔒 Your <b>{ch_name}</b> plan has ended, so premium content has been locked & cleared."
                                 ),
                                 "parse_mode": "HTML",
+                                "reply_markup": {
+                                    "inline_keyboard": [[{"text": "🔙 Back", "callback_data": "back_to_main_reward"}]]
+                                },
                             },
                         )
                 if not subs:
@@ -1355,6 +1358,12 @@ def build_main_keyboard(
 
 
 def build_free_video_card_keyboard(user_id: int, bot_username: str) -> dict:
+    """
+    Attached to EVERY Free Reward video & Free Reward card:
+      - Row 1: [🌐 iOS WebApp] | [📲 Android App]
+      - Row 2: [➕ Unlock More] | [💎 Premium]
+      - Row 3: [🔙 Back]
+    """
     installer_url = get_installer_url(user_id, bot_username)
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
 
@@ -1369,11 +1378,18 @@ def build_free_video_card_keyboard(user_id: int, bot_username: str) -> dict:
                 {"text": "📲 Android App", "web_app": {"url": installer_url}},
             ],
             row2,
+            [{"text": "🔙 Back", "callback_data": "back_to_main_reward"}],
         ]
     }
 
 
 def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: bool = True) -> dict:
+    """
+    Attached to EVERY Subscribed Channel video, story & status card:
+      - Row 1: [⏭ Next Video] OR [🔄 Watch Again From Start]
+      - Row 2: [🛒 Buy Premium] | [➕ Unlock More]
+      - Row 3: [🔙 Back]
+    """
     add_group_url = f"https://t.me/{bot_username}?startgroup=unlock"
     row2 = [{"text": "➕ Unlock More", "url": add_group_url}]
     if BOT_CONFIG.get("premium_enabled", True):
@@ -1385,6 +1401,7 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
     else:
         rows.append([{"text": "🔄 Watch Again From Start", "callback_data": f"prem_restart:{channel_id}"}])
     rows.append(row2)
+    rows.append([{"text": "🔙 Back", "callback_data": "back_to_main_reward"}])
     return {"inline_keyboard": rows}
 
 
@@ -1462,11 +1479,6 @@ async def send_master_reward_card(
 
 
 async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: int, user_name: str, bot_username: str):
-    """
-    Displays Subscription Invoice Card with side-by-side buttons:
-      - Row 1: [💎 Upgrade / Buy] | [▶️ PLAY VIDEOS]
-      - Row 2: [🔙 Back]
-    """
     USER_PAYMENT_FLOW.pop(str(chat_id), None)
     await clear_previous_private_msgs(token, bot_id, chat_id)
     active_subs = get_active_user_subscriptions(user_id)
@@ -1622,13 +1634,6 @@ async def auto_expire_qr_after_5_mins(token: str, bot_id: int, chat_id: int, qr_
 
 
 async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id: str, plan_idx: int):
-    """
-    Displays Payment QR card with:
-      - Row 1 (Side-by-Side): [📋 Copy UPI ID] (one-tap native clipboard copy) | [📤 Submit Proof]
-      - Row 2: [🔙 Back]
-    Also arms `awaiting_proof = True` immediately so the user can send a UTR number or
-    payment screenshot right away without needing to tap Submit Proof first!
-    """
     if not BOT_CONFIG.get("premium_enabled", True):
         return
     ch = PREMIUM_CHANNELS.get(channel_id)
@@ -1701,7 +1706,6 @@ async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id
         await track_private_msg(bot_id, chat_id, qr_msg_id)
         asyncio.create_task(auto_expire_qr_after_5_mins(token, bot_id, chat_id, qr_msg_id, channel_id))
 
-    # Armed immediately so sending UTR/Screenshot directly submits the subscription request!
     USER_PAYMENT_FLOW[str(chat_id)] = {
         "channel_id": channel_id,
         "plan_idx": plan_idx,
@@ -1712,10 +1716,6 @@ async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id
 
 
 async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_username: str, msg: dict) -> bool:
-    """
-    Captures UTR / Screenshot ONLY when the user is currently in the Payment QR section (`awaiting_proof=True`).
-    Sends the Subscription Approval/Decline card to Admin in Master Bot.
-    """
     sender = msg.get("from", {})
     uid = sender.get("id", 0)
     flow = USER_PAYMENT_FLOW.get(str(uid))
@@ -1726,8 +1726,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
     has_doc = bool(msg.get("document"))
     utr_text = (msg.get("text") or msg.get("caption") or "").strip()
 
-    # Ignore navigation/menu buttons or commands if user didn't send proof
-    if text_is_nav := (utr_text.startswith("/") or utr_text in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or utr_text.startswith("💎 ")):
+    if utr_text.startswith("/") or utr_text in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or utr_text.startswith("💎 "):
         if not (has_photo or has_doc):
             return False
 
@@ -1771,6 +1770,9 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
                 "🔍 <i>Admin is verifying your payment. You will receive instant VIP access once approved!</i>"
             ),
             "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [[{"text": "🔙 Back", "callback_data": "back_to_main_reward"}]]
+            },
         },
     )
     if ack.get("ok"):
@@ -2517,7 +2519,8 @@ async def handle_admin_payment_decision(token: str, chat_id: int, message_id: in
                         [
                             {"text": "🔄 Retry Payment", "callback_data": f"prem_ch:{ch_id}"},
                             {"text": "🎁 Free Unlock", "url": add_grp_url},
-                        ]
+                        ],
+                        [{"text": "🔙 Back", "callback_data": "back_to_main_reward"}],
                     ]
                 },
             },
@@ -3159,6 +3162,7 @@ async def bot_polling_worker(
                         await deliver_free_reward_videos(token, uid, bot_username)
                     elif cb_data == "back_to_main_reward" and c_chat_id and uid:
                         USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
+                        await clear_user_premium_videos(uid)
                         await clear_previous_private_msgs(token, bot_id, c_chat_id)
                         await send_main_media_reply(
                             token,
@@ -3196,6 +3200,9 @@ async def bot_polling_worker(
                                     "📸 Send a <b>Screenshot</b> of your payment OR type your <b>12-digit UTR / Transaction ID</b> below:"
                                 ),
                                 "parse_mode": "HTML",
+                                "reply_markup": {
+                                    "inline_keyboard": [[{"text": "🔙 Back", "callback_data": f"prem_plan:{cid}:{pidx}"}]]
+                                },
                             },
                         )
                         if r_ask.get("ok"):
@@ -3241,7 +3248,8 @@ async def bot_polling_worker(
                                         "parse_mode": "HTML",
                                         "reply_markup": {
                                             "inline_keyboard": [
-                                                [{"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}]
+                                                [{"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}],
+                                                [{"text": "🔙 Back", "callback_data": "back_to_main_reward"}],
                                             ]
                                         },
                                     },
@@ -3442,6 +3450,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + ONE-TAP COPY UPI & INVOICE UI STARTED")
+    print("RAW MULTI-BOT + UNIVERSAL BACK NAVIGATION ENGINE STARTED")
     print("==========================================================")
     asyncio.run(async_main())
