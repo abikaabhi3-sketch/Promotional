@@ -109,17 +109,12 @@ FREE_VIDEOS = []
 USER_BOTS = {}            # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "owner_name": str}]}
 USER_STATES = {}          # {str(owner_user_id): {...}}
 USER_SUBSCRIPTIONS = {}   # {str(user_id): {channel_id: {"activated_at": float, "expires_at": float, "plan_label": str, "price": str, "idx": int}}}
-USER_PAYMENT_FLOW = {}    # {str(user_id): {...}}
+USER_PAYMENT_FLOW = {}    # {str(user_id): {"channel_id": str, "plan_idx": int, "awaiting_proof": bool, "bot_token": str, "qr_msg_id": int}}
 PENDING_PAYMENTS = {}     # {pay_id: {...}}
 ACTIVE_PREMIUM_MSGS = {}  # {str(user_id): [{"bot_token": str, "chat_id": int, "message_id": int}]}
 
-# Anchor message IDs that hold the persistent bottom ReplyKeyboard (NEVER deleted by clear_previous_private_msgs!)
 PERSISTENT_MENU_ANCHORS = {}  # {f"{bot_id}:{chat_id}": message_id}
-
-# Live Support Chat Routing (User <-> Personal/Master Bot <-> Admin)
-# Maps admin_chat_msg_id -> {"target_user_id": int, "via_token": str, "via_bot_username": str, "user_name": str}
 ADMIN_CHAT_BRIDGE = {}
-# Maps admin_pending_reply -> {"target_user_id": int, "via_token": str, "via_bot_username": str, "user_name": str}
 ADMIN_ACTIVE_REPLY_TARGET = {}
 
 RUNNING_TOKENS = set()
@@ -559,10 +554,6 @@ async def track_private_msg(bot_id: int, chat_id: int, message_id: int):
 
 
 async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, user_msg_id: int = 0):
-    """
-    Deletes previous transient messages in private chat while STRICTLY PROTECTING
-    the persistent bottom menu anchor message so the bottom menu NEVER hides or closes!
-    """
     if user_msg_id:
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": user_msg_id})
 
@@ -576,11 +567,6 @@ async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, use
 
 
 async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_id: int, force_refresh: bool = False):
-    """
-    Sends/updates a dedicated persistent menu anchor message for the Personal Bot owner.
-    Because `clear_previous_private_msgs` never deletes this anchor message, Telegram keeps
-    the bottom reply keyboard open permanently across every video, plan, and chat reply!
-    """
     key = f"{bot_id}:{owner_id}"
     existing_anchor = PERSISTENT_MENU_ANCHORS.get(key)
 
@@ -626,10 +612,6 @@ async def forward_user_chat_to_admin(
     is_personal: bool,
     msg: dict,
 ):
-    """
-    Forwards any user/owner message sent to Master Bot OR any Personal Bot directly
-    to Admin (8844973990) in Master Bot chat, with inline [💬 Reply to User] and Swipe-to-Reply support!
-    """
     sender = msg.get("from", {})
     uid = sender.get("id", 0)
     if not uid or uid == ADMIN_ID:
@@ -706,7 +688,6 @@ async def forward_user_chat_to_admin(
 
 
 async def deliver_admin_reply_to_user(target_info: dict, admin_msg: dict) -> bool:
-    """Delivers Admin's reply (text or photo) back to the exact user via the exact bot they messaged."""
     target_uid = target_info["target_user_id"]
     via_token = target_info["via_token"]
     via_bot_username = target_info["via_bot_username"]
@@ -1408,11 +1389,6 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, has_more: b
 
 
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
-    """
-    Persistent Bottom Reply Keyboard for the Personal Bot's Owner:
-    - Always stays visible (never hides or closes).
-    - Places subscribed Premium Channels + [💎 Premium] + [📋 My Plan] side-by-side (2 buttons per row).
-    """
     active_subs = get_active_user_subscriptions(user_id)
     all_buttons = []
 
@@ -1486,6 +1462,12 @@ async def send_master_reward_card(
 
 
 async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: int, user_name: str, bot_username: str):
+    """
+    Displays Subscription Invoice Card with side-by-side buttons:
+      - Row 1: [💎 Upgrade / Buy] | [▶️ PLAY VIDEOS]
+      - Row 2: [🔙 Back]
+    """
+    USER_PAYMENT_FLOW.pop(str(chat_id), None)
     await clear_previous_private_msgs(token, bot_id, chat_id)
     active_subs = get_active_user_subscriptions(user_id)
     st = get_user_state(user_id)
@@ -1500,7 +1482,7 @@ async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: i
 
     if not active_subs:
         lines.append("📭 <b>Active VIP Subscriptions:</b> <i>None</i>\n")
-        lines.append("<i>Tap '💎 Premium' below to subscribe to a VIP channel!</i>")
+        lines.append("<i>Tap '💎 Upgrade / Buy' below to subscribe to a VIP channel!</i>")
     else:
         for idx, (cid, info) in enumerate(active_subs.items(), start=1):
             ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
@@ -1518,10 +1500,15 @@ async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: i
                 "━━━━━━━━━━━━━━━━━━━━"
             )
 
-    buttons = []
+    row1 = []
     if BOT_CONFIG.get("premium_enabled", True):
-        buttons.append([{"text": "💎 Upgrade / Buy Premium", "callback_data": "open_premium_store"}])
-    buttons.append([{"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}])
+        row1.append({"text": "💎 Upgrade / Buy", "callback_data": "open_premium_store"})
+    row1.append({"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"})
+
+    buttons = [
+        row1,
+        [{"text": "🔙 Back", "callback_data": "back_to_main_reward"}],
+    ]
 
     res = await tg_async(
         token,
@@ -1544,6 +1531,7 @@ async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
     if not BOT_CONFIG.get("premium_enabled", True):
         return
 
+    USER_PAYMENT_FLOW.pop(str(chat_id), None)
     await clear_previous_private_msgs(token, bot_id, chat_id)
 
     lines = [
@@ -1586,6 +1574,7 @@ async def send_channel_plans_card(token: str, bot_id: int, chat_id: int, channel
     if not ch:
         return
 
+    USER_PAYMENT_FLOW.pop(str(chat_id), None)
     await clear_previous_private_msgs(token, bot_id, chat_id)
 
     plans = ch.get("plans", [])
@@ -1633,6 +1622,13 @@ async def auto_expire_qr_after_5_mins(token: str, bot_id: int, chat_id: int, qr_
 
 
 async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id: str, plan_idx: int):
+    """
+    Displays Payment QR card with:
+      - Row 1 (Side-by-Side): [📋 Copy UPI ID] (one-tap native clipboard copy) | [📤 Submit Proof]
+      - Row 2: [🔙 Back]
+    Also arms `awaiting_proof = True` immediately so the user can send a UTR number or
+    payment screenshot right away without needing to tap Submit Proof first!
+    """
     if not BOT_CONFIG.get("premium_enabled", True):
         return
     ch = PREMIUM_CHANNELS.get(channel_id)
@@ -1651,15 +1647,17 @@ async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id
         f"🏦 <b>UPI ID:</b> <code>{upi_id}</code>\n"
         "⏱ <i>Note: This QR code expires automatically in 5 minutes.</i>\n\n"
         "📲 <b>Steps to Activate:</b>\n"
-        "1️⃣ Scan the QR code above or copy the UPI ID.\n"
+        "1️⃣ Tap <b>'📋 Copy UPI ID'</b> below or scan the QR code.\n"
         f"2️⃣ Pay <b>{plan['price']}</b> via GPay / PhonePe / Paytm / UPI.\n"
-        "3️⃣ Tap <b>'📤 Submit Payment Proof'</b> below and send your screenshot or UTR number."
+        "3️⃣ <b>Directly send your Payment Screenshot or 12-digit UTR number in chat now!</b>"
     )
 
     kb = {
         "inline_keyboard": [
-            [{"text": f"📋 Copy UPI ID: {upi_id}", "callback_data": "copy_upi_info"}],
-            [{"text": "📤 Submit Payment Proof", "callback_data": f"submit_proof:{channel_id}:{plan_idx}"}],
+            [
+                {"text": "📋 Copy UPI ID", "copy_text": {"text": upi_id}},
+                {"text": "📤 Submit Proof", "callback_data": f"submit_proof:{channel_id}:{plan_idx}"},
+            ],
             [{"text": "🔙 Back", "callback_data": f"prem_ch:{channel_id}"}],
         ]
     }
@@ -1703,16 +1701,21 @@ async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id
         await track_private_msg(bot_id, chat_id, qr_msg_id)
         asyncio.create_task(auto_expire_qr_after_5_mins(token, bot_id, chat_id, qr_msg_id, channel_id))
 
+    # Armed immediately so sending UTR/Screenshot directly submits the subscription request!
     USER_PAYMENT_FLOW[str(chat_id)] = {
         "channel_id": channel_id,
         "plan_idx": plan_idx,
-        "awaiting_proof": False,
+        "awaiting_proof": True,
         "bot_token": token,
         "qr_msg_id": qr_msg_id,
     }
 
 
 async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_username: str, msg: dict) -> bool:
+    """
+    Captures UTR / Screenshot ONLY when the user is currently in the Payment QR section (`awaiting_proof=True`).
+    Sends the Subscription Approval/Decline card to Admin in Master Bot.
+    """
     sender = msg.get("from", {})
     uid = sender.get("id", 0)
     flow = USER_PAYMENT_FLOW.get(str(uid))
@@ -1722,6 +1725,11 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
     has_photo = bool(msg.get("photo"))
     has_doc = bool(msg.get("document"))
     utr_text = (msg.get("text") or msg.get("caption") or "").strip()
+
+    # Ignore navigation/menu buttons or commands if user didn't send proof
+    if text_is_nav := (utr_text.startswith("/") or utr_text in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or utr_text.startswith("💎 ")):
+        if not (has_photo or has_doc):
+            return False
 
     if not (has_photo or has_doc or utr_text):
         return False
@@ -1757,10 +1765,10 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
         {
             "chat_id": uid,
             "text": (
-                "⏳ <b>Payment Proof Submitted Successfully!</b>\n\n"
+                "⏳ <b>Subscription Request Submitted!</b>\n\n"
                 f"📺 <b>Channel:</b> {ch['name']}\n"
                 f"⏳ <b>Plan:</b> {plan['label']} ({plan['price']})\n"
-                "🔍 <i>Admin is verifying your payment. You will receive instant access once approved!</i>"
+                "🔍 <i>Admin is verifying your payment. You will receive instant VIP access once approved!</i>"
             ),
             "parse_mode": "HTML",
         },
@@ -1769,14 +1777,14 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
         await track_private_msg(bot_id, uid, ack["result"]["message_id"])
 
     admin_caption = (
-        "🔔 <b>NEW PREMIUM PAYMENT PROOF RECEIVED</b>\n\n"
+        "🔔 <b>NEW SUBSCRIPTION PAYMENT REQUEST</b>\n\n"
         f"👤 <b>User:</b> {user_name} ({username_tag})\n"
         f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
         f"🤖 <b>Via Bot:</b> @{bot_username}\n"
         f"📺 <b>Channel:</b> <b>{ch['name']}</b>\n"
         f"⏳ <b>Plan:</b> <b>{plan['label']}</b>\n"
         f"💰 <b>Price:</b> <b>{plan['price']}</b>\n"
-        f"🧾 <b>UTR / Note:</b> <code>{utr_text or 'Screenshot Attached'}</code>"
+        f"🧾 <b>UTR / Proof:</b> <code>{utr_text or 'Screenshot Attached'}</code>"
     )
 
     admin_kb = {
@@ -2558,7 +2566,6 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
         return True
 
-    # 1. Check if Admin is replying via Swipe-to-Reply to a forwarded user chat message
     reply_to = msg.get("reply_to_message")
     if is_private and reply_to:
         replied_id = reply_to.get("message_id")
@@ -2567,7 +2574,6 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             await deliver_admin_reply_to_user(bridge_target, msg)
             return True
 
-    # 2. Check if Admin clicked [💬 Reply to User] button and is sending the reply now
     active_reply_target = ADMIN_ACTIVE_REPLY_TARGET.get(ADMIN_ID)
     if is_private and active_reply_target and not pending:
         ADMIN_ACTIVE_REPLY_TARGET.pop(ADMIN_ID, None)
@@ -3105,7 +3111,6 @@ async def bot_polling_worker(
                     if not is_personal and cb_data.startswith("adm_chat_reply:") and uid == ADMIN_ID:
                         _, target_uid_str, via_b_user = cb_data.split(":", 2)
                         target_uid_int = int(target_uid_str)
-                        # Resolve bot token
                         resolved_tok = BOT_CONFIG["master_token"]
                         for b_list in USER_BOTS.values():
                             for b_rec in b_list:
@@ -3142,18 +3147,6 @@ async def bot_polling_worker(
                         )
                         continue
 
-                    if cb_data == "copy_upi_info":
-                        await tg_async(
-                            token,
-                            "answerCallbackQuery",
-                            {
-                                "callback_query_id": cb_id,
-                                "text": f"📋 UPI ID: {BOT_CONFIG['upi_id']}\nTap the code text in message to copy!",
-                                "show_alert": True,
-                            },
-                        )
-                        continue
-
                     await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
 
                     if cb_data == "trigger_create_bot" and uid:
@@ -3161,9 +3154,11 @@ async def bot_polling_worker(
                     elif cb_data == "my_plan_invoice" and c_chat_id and uid:
                         await send_my_plan_invoice(token, bot_id, c_chat_id, uid, first_name, bot_username)
                     elif cb_data == "play_free_videos" and c_chat_id and uid:
+                        USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, c_chat_id)
                         await deliver_free_reward_videos(token, uid, bot_username)
                     elif cb_data == "back_to_main_reward" and c_chat_id and uid:
+                        USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, c_chat_id)
                         await send_main_media_reply(
                             token,
@@ -3174,10 +3169,8 @@ async def bot_polling_worker(
                             owner_id=owner_id,
                         )
                     elif cb_data == "open_premium_store" and c_chat_id:
-                        USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await send_premium_channel_store(token, bot_id, c_chat_id)
                     elif cb_data.startswith("prem_ch:") and c_chat_id:
-                        USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         cid = cb_data.split(":", 1)[1]
                         await send_channel_plans_card(token, bot_id, c_chat_id, cid)
                     elif cb_data.startswith("prem_plan:") and c_chat_id:
@@ -3284,13 +3277,17 @@ async def bot_polling_worker(
                 first_name = sender.get("first_name", "Friend")
                 text_in = (msg.get("text") or "").strip()
 
-                # Forward any non-command private chat message from users/owners directly to Admin Support!
+                # 1. If user is currently in Payment QR section, capture UTR / Screenshot directly as Subscription Request!
+                if is_private and await handle_user_payment_proof_submission(token, bot_id, bot_username, msg):
+                    continue
+
+                # 2. Otherwise, forward any non-command private chat message to Admin Support Chat!
                 if is_private and uid and uid != ADMIN_ID and not text_in.startswith("/"):
                     is_menu_btn = text_in in ("📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or text_in.startswith("💎 ")
                     if not is_menu_btn:
                         await forward_user_chat_to_admin(token, bot_username, is_personal, msg)
 
-                # OTHER USERS STARTING/MESSAGING SOMEONE'S PERSONAL BOT IN PRIVATE:
+                # 3. Non-owners messaging a Personal Bot in private get Main Reply
                 if is_personal and is_private and uid != owner_id:
                     await send_main_media_reply(
                         token,
@@ -3302,11 +3299,7 @@ async def bot_polling_worker(
                     )
                     continue
 
-                # Check if Owner is submitting Payment Proof
-                if is_private and await handle_user_payment_proof_submission(token, bot_id, bot_username, msg):
-                    continue
-
-                # Handle Personal Bot Bottom Menu Buttons (Owner Only):
+                # 4. Handle Personal Bot Bottom Menu Buttons (Owner Only):
                 if is_personal and is_private and uid == owner_id and text_in:
                     if text_in == "📋 My Plan":
                         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
@@ -3327,11 +3320,12 @@ async def bot_polling_worker(
                                 matched_cid = cid
                                 break
                         if matched_cid:
+                            USER_PAYMENT_FLOW.pop(str(chat_id), None)
                             await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                             await deliver_premium_channel_videos(token, uid, bot_username, matched_cid, restart_from_zero=False)
                             continue
 
-                # Handle /start commands
+                # 5. Handle /start commands
                 if text_in.startswith("/start"):
                     parts = text_in.split(maxsplit=1)
                     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -3376,6 +3370,7 @@ async def bot_polling_worker(
 
                     # PERSONAL BOT PRIVATE START (Owner Only):
                     if is_personal and is_private and uid == owner_id:
+                        USER_PAYMENT_FLOW.pop(str(chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
                         await ensure_persistent_personal_bottom_menu(token, bot_id, uid, force_refresh=True)
                         await send_main_media_reply(
@@ -3447,6 +3442,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + PERSISTENT MENU & LIVE SUPPORT BRIDGE")
+    print("RAW MULTI-BOT + ONE-TAP COPY UPI & INVOICE UI STARTED")
     print("==========================================================")
     asyncio.run(async_main())
