@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask
 
 # =========================================================
 # CORE CONFIGURATION
@@ -107,7 +107,7 @@ MAX_CACHE_SIZE = 5000
 
 FREE_VIDEOS = []
 USER_BOTS = {}            # {str(owner_user_id): [{"bot_id": int, "token": str, "username": str, "name": str, "owner_name": str}]}
-USER_STATES = {}          # {str(owner_user_id): {"total_free_unlocked": int, "free_watched_idx": int, "unlocked_groups": [int], ...}}
+USER_STATES = {}          # {str(owner_user_id): {"total_free_unlocked": int, "free_watched_idx": int, "pool_cursor": int, "unlocked_groups": [int], ...}}
 USER_SUBSCRIPTIONS = {}   # {str(user_id): {channel_id: {"activated_at": float, "expires_at": float, "plan_label": str, "price": str, "idx": int}}}
 USER_PAYMENT_FLOW = {}    # {str(user_id): {"channel_id": str, "plan_idx": int, "awaiting_proof": bool, "bot_token": str, "qr_msg_id": int}}
 PENDING_PAYMENTS = {}     # {pay_id: {...}}
@@ -116,6 +116,7 @@ ACTIVE_PREMIUM_MSGS = {}  # {str(user_id): [{"bot_token": str, "chat_id": int, "
 PERSISTENT_MENU_ANCHORS = {}  # {f"{bot_id}:{chat_id}": message_id}
 ADMIN_CHAT_BRIDGE = {}
 ADMIN_ACTIVE_REPLY_TARGET = {}
+ADMIN_PANEL_MSGS = []         # Tracks previous Admin Panel / Upload status cards to auto-delete!
 
 RUNNING_TOKENS = set()
 PROCESSED_BOT_IDS = set()
@@ -332,6 +333,7 @@ def get_user_state(user_id: int) -> dict:
             "has_reward": False,
             "total_free_unlocked": 0,
             "free_watched_idx": 0,
+            "pool_cursor": 0,
             "unlocked_groups": [],
             "active_personal_bot_id": 0,
             "active_personal_username": "",
@@ -343,6 +345,8 @@ def get_user_state(user_id: int) -> dict:
         st["total_free_unlocked"] = st.pop("free_quota", 0)
     if "free_watched_idx" not in st:
         st["free_watched_idx"] = st.pop("free_idx", 0)
+    if "pool_cursor" not in st:
+        st["pool_cursor"] = st["free_watched_idx"]
     if "unlocked_groups" not in st:
         st["unlocked_groups"] = []
     return st
@@ -573,6 +577,33 @@ async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, use
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": mid})
 
 
+async def clear_previous_admin_msgs(token: str, keep_msg_id: int = 0):
+    """Automatically deletes all previous Admin Panel / Upload confirmation messages so only the active card remains."""
+    for mid in list(ADMIN_PANEL_MSGS):
+        if keep_msg_id and mid == keep_msg_id:
+            continue
+        await tg_async(token, "deleteMessage", {"chat_id": ADMIN_ID, "message_id": mid})
+    ADMIN_PANEL_MSGS.clear()
+    if keep_msg_id:
+        ADMIN_PANEL_MSGS.append(keep_msg_id)
+
+
+async def send_clean_admin_card(token: str, chat_id: int, text: str, reply_markup: dict = None):
+    """Deletes previous Admin Panel / Upload status messages and sends a single clean card."""
+    await clear_previous_admin_msgs(token)
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    res = await tg_async(token, "sendMessage", payload)
+    if res.get("ok"):
+        ADMIN_PANEL_MSGS.append(res["result"]["message_id"])
+    return res
+
+
 async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_id: int, force_refresh: bool = False):
     key = f"{bot_id}:{owner_id}"
     existing_anchor = PERSISTENT_MENU_ANCHORS.get(key)
@@ -771,6 +802,7 @@ async def handle_personal_bot_deleted(owner_id: int, deleted_token: str, deleted
         st["has_reward"] = False
         st["total_free_unlocked"] = 0
         st["free_watched_idx"] = 0
+        st["pool_cursor"] = 0
         st["unlocked_groups"] = []
         st["active_personal_bot_id"] = 0
         st["active_personal_username"] = ""
@@ -1518,7 +1550,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# CONTENT DELIVERY ENGINES (CUMULATIVE UNLOCK + BATCH NEXT)
+# CONTENT DELIVERY ENGINES (GUARANTEED FULL COUNT + UNLOCK MORE ON LAST)
 # =========================================================
 async def deliver_free_reward_videos(
     personal_token: str,
@@ -1526,6 +1558,11 @@ async def deliver_free_reward_videos(
     bot_username: str,
     restart_from_zero: bool = False,
 ):
+    """
+    Delivers exact `to_send` count (e.g. 5 or 10 out of 10) without dropping the 10th video
+    even if an individual file fails to relay, and guarantees the final unlocked video (e.g. #10 / 10)
+    shows the [➕ Unlock More] button!
+    """
     state = get_user_state(user_id)
     pool = FREE_VIDEOS
 
@@ -1563,19 +1600,24 @@ async def deliver_free_reward_videos(
     batch_size = BOT_CONFIG["free_video_limit"]
     to_send = min(batch_size, remaining_unlocked)
 
-    for _ in range(to_send):
-        current_pos = state["free_watched_idx"] + 1
-        vid_item = pool[state["free_watched_idx"] % len(pool)]
-        state["free_watched_idx"] += 1
+    delivered_in_batch = 0
+    attempts = 0
+    max_attempts = max(to_send * 3, len(pool) + to_send)
 
-        is_still_more = state["free_watched_idx"] < total_unlocked
+    while delivered_in_batch < to_send and attempts < max_attempts:
+        attempts += 1
+        vid_item = pool[state["pool_cursor"] % len(pool)]
+        state["pool_cursor"] += 1
+
+        next_watched_pos = state["free_watched_idx"] + 1
+        is_still_more = next_watched_pos < total_unlocked
         video_kb = build_free_video_card_keyboard(user_id, bot_username, has_more_free=is_still_more)
 
         custom_cap = (vid_item.get("caption") or "").strip()
         video_caption = (
             f"{custom_cap}\n\n" if custom_cap else ""
         ) + (
-            f"🎬 <b>Free Reward Video #{current_pos} / {total_unlocked}</b>\n\n"
+            f"🎬 <b>Free Reward Video #{next_watched_pos} / {total_unlocked}</b>\n\n"
             "✨ <b>Watch unlimited videos in one place!</b>\n"
             "👇 <i>Tap iOS WebApp or Android App below:</i>"
         )
@@ -1613,8 +1655,12 @@ async def deliver_free_reward_videos(
                 if new_p_file_id:
                     bot_cache[bot_username] = new_p_file_id
 
-        if sent_res and sent_res.get("ok") and p_bot_id:
-            await track_private_msg(p_bot_id, user_id, sent_res["result"]["message_id"])
+        # Only advance watched count when Telegram confirms delivery succeeded!
+        if sent_res and sent_res.get("ok"):
+            state["free_watched_idx"] = next_watched_pos
+            delivered_in_batch += 1
+            if p_bot_id:
+                await track_private_msg(p_bot_id, user_id, sent_res["result"]["message_id"])
 
         await asyncio.sleep(0.35)
 
@@ -1803,6 +1849,7 @@ async def prune_deleted_user_bots():
                 st["has_reward"] = False
                 st["total_free_unlocked"] = 0
                 st["free_watched_idx"] = 0
+                st["pool_cursor"] = 0
                 st["unlocked_groups"] = []
                 st["active_personal_bot_id"] = 0
                 st["active_personal_username"] = ""
@@ -1912,6 +1959,9 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
     action = parts[1]
     back_kb = {"inline_keyboard": [[{"text": "🔙 Back to Admin Panel", "callback_data": "adm:back"}]]}
 
+    # Ensure current card is tracked and older upload/panel cards are cleaned up
+    await clear_previous_admin_msgs(token, keep_msg_id=message_id)
+
     if action == "toggle_bot":
         BOT_CONFIG["bot_active"] = not BOT_CONFIG["bot_active"]
         save_db(sync_cloud=True)
@@ -1931,6 +1981,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
 
     if action == "close":
         admin_pending_action.pop(ADMIN_ID, None)
+        ADMIN_PANEL_MSGS.clear()
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": message_id})
         return
@@ -2235,9 +2286,10 @@ async def process_admin_message(token: str, msg: dict) -> bool:
     if text_in.startswith("/admin") and is_private:
         admin_pending_action.pop(ADMIN_ID, None)
         ADMIN_ACTIVE_REPLY_TARGET.pop(ADMIN_ID, None)
+        await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
         await prune_deleted_user_bots()
         t, kb = get_admin_panel()
-        await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+        await send_clean_admin_card(token, chat_id, t, kb)
         return True
 
     reply_to = msg.get("reply_to_message")
@@ -2260,7 +2312,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         save_db(sync_cloud=True)
         admin_pending_action.pop(ADMIN_ID, None)
         t, kb = get_admin_panel()
-        await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "✅ <b>Payment QR Code Image Updated!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+        await send_clean_admin_card(token, chat_id, "✅ <b>Payment QR Code Image Updated!</b>\n\n" + t, kb)
         return True
 
     doc = msg.get("document")
@@ -2272,9 +2324,10 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             save_db(sync_cloud=True)
             admin_pending_action.pop(ADMIN_ID, None)
             t, kb = get_admin_panel()
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": f"✅ <b>APK Updated!</b> (<code>{doc.get('file_name')}</code>)\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+            await send_clean_admin_card(token, chat_id, f"✅ <b>APK Updated!</b> (<code>{doc.get('file_name')}</code>)\n\n" + t, kb)
             return True
 
+    # Direct Video Upload (Free Pool OR Specific Premium Channel) -> Auto-deletes previous confirmation card!
     vid = msg.get("video")
     if vid and pending and (pending == "upload_free" or pending.startswith("up_pch:")):
         await copy_upload_to_storage_channel(token, chat_id, msg_id)
@@ -2288,15 +2341,11 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             FREE_VIDEOS.append(entry)
             total = len(FREE_VIDEOS)
             save_db(sync_cloud=True)
-            await tg_async(
+            await send_clean_admin_card(
                 token,
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"✅ <b>Added to Free Reward Videos & Storage Channel!</b> (Total: <code>{total}</code>)\nSend more videos or tap Back.",
-                    "parse_mode": "HTML",
-                    "reply_markup": back_kb,
-                },
+                chat_id,
+                f"✅ <b>Added to Free Reward Videos & Storage Channel!</b> (Total: <code>{total}</code>)\nSend more videos or tap Back.",
+                back_kb,
             )
             return True
         else:
@@ -2305,15 +2354,11 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             if ch:
                 ch.setdefault("videos", []).append(entry)
                 save_db(sync_cloud=True)
-                await tg_async(
+                await send_clean_admin_card(
                     token,
-                    "sendMessage",
-                    {
-                        "chat_id": chat_id,
-                        "text": f"✅ <b>Video Added to {ch['name']} & Storage Channel!</b> (Total: <code>{len(ch['videos'])}</code>)\nSend more videos/stories or tap Back.",
-                        "parse_mode": "HTML",
-                        "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
-                    },
+                    chat_id,
+                    f"✅ <b>Video Added to {ch['name']} & Storage Channel!</b> (Total: <code>{len(ch['videos'])}</code>)\nSend more videos/stories or tap Back.",
+                    {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
                 )
             return True
 
@@ -2323,7 +2368,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
     if pending == "upload_free" and text_in.lower() == "clear":
         FREE_VIDEOS.clear()
         save_db(sync_cloud=True)
-        await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "🗑 <b>Free video pool cleared!</b>", "parse_mode": "HTML", "reply_markup": back_kb})
+        await send_clean_admin_card(token, chat_id, "🗑 <b>Free video pool cleared!</b>", back_kb)
         return True
 
     if pending.startswith("up_pch:"):
@@ -2334,15 +2379,11 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         if text_in.lower() == "clear":
             ch["videos"] = []
             save_db(sync_cloud=True)
-            await tg_async(
+            await send_clean_admin_card(
                 token,
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": "🗑 <b>Channel content cleared!</b>",
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
-                },
+                chat_id,
+                "🗑 <b>Channel content cleared!</b>",
+                {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
             )
             return True
 
@@ -2353,15 +2394,11 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         }
         ch.setdefault("videos", []).append(story_entry)
         save_db(sync_cloud=True)
-        await tg_async(
+        await send_clean_admin_card(
             token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": f"📖 <b>Story Script Added to {ch['name']} & Storage Channel!</b> (Total Items: <code>{len(ch['videos'])}</code>)\nSend more stories/videos or tap Back.",
-                "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
-            },
+            chat_id,
+            f"📖 <b>Story Script Added to {ch['name']} & Storage Channel!</b> (Total Items: <code>{len(ch['videos'])}</code>)\nSend more stories/videos or tap Back.",
+            {"inline_keyboard": [[{"text": "🔙 Back to Premium Menu", "callback_data": "adm:prem_menu"}]]},
         )
         return True
 
@@ -2387,7 +2424,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         save_db(sync_cloud=True)
         admin_pending_action.pop(ADMIN_ID, None)
         t, kb = get_admin_premium_menu()
-        await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": f"✅ <b>Created Channel: {cname}!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+        await send_clean_admin_card(token, chat_id, f"✅ <b>Created Channel: {cname}!</b>\n\n" + t, kb)
         return True
 
     if pending.startswith("pl_pch:"):
@@ -2400,7 +2437,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             save_db(sync_cloud=True)
             admin_pending_action.pop(ADMIN_ID, None)
             t, kb = get_admin_premium_menu()
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "🗑 <b>Channel Deleted!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+            await send_clean_admin_card(token, chat_id, "🗑 <b>Channel Deleted!</b>\n\n" + t, kb)
             return True
 
         new_plans = []
@@ -2417,9 +2454,9 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             save_db(sync_cloud=True)
             admin_pending_action.pop(ADMIN_ID, None)
             t, kb = get_admin_premium_menu()
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": f"✅ <b>Updated Plans for {ch['name']}!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+            await send_clean_admin_card(token, chat_id, f"✅ <b>Updated Plans for {ch['name']}!</b>\n\n" + t, kb)
         else:
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "⚠️ Invalid format. Use: `1 Month | 30 | ₹199`"})
+            await send_clean_admin_card(token, chat_id, "⚠️ Invalid format. Use: `1 Month | 30 | ₹199`", back_kb)
         return True
 
     if pending == "edit_upi_qr":
@@ -2454,7 +2491,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
             target_owner_id = None
 
         if p_tok == BOT_CONFIG["master_token"]:
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "⚠️ That is the Master Bot token! Please enter a Personal Bot token.", "reply_markup": back_kb})
+            await send_clean_admin_card(token, chat_id, "⚠️ That is the Master Bot token! Please enter a Personal Bot token.", back_kb)
             return True
 
         me_res = await tg_async(p_tok, "getMe")
@@ -2481,36 +2518,33 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
             asyncio.create_task(bot_polling_worker(p_tok, target_owner_id, b_user, is_personal=True, drop_old=False))
             active_subs_cnt = len(get_active_user_subscriptions(target_owner_id))
-            await tg_async(
+            admin_pending_action.pop(ADMIN_ID, None)
+            t, kb = get_admin_panel()
+            await send_clean_admin_card(
                 token,
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": (
-                        f"✅ <b>Restored Personal Bot @{b_user}!</b>\n"
-                        f"👤 <b>Linked Owner ID:</b> <code>{target_owner_id}</code>\n"
-                        f"🎁 <b>Unlocked Free Videos Restored:</b> <code>{st['total_free_unlocked']}</code>\n"
-                        f"💎 <b>Active Subscriptions Restored:</b> <code>{active_subs_cnt}</code>\n"
-                        "<i>All rewards & subscriptions for this owner are active immediately!</i>"
-                    ),
-                    "parse_mode": "HTML",
-                },
+                chat_id,
+                (
+                    f"✅ <b>Restored Personal Bot @{b_user}!</b> (Owner: <code>{target_owner_id}</code> | "
+                    f"Free: <code>{st['total_free_unlocked']}</code> | VIP: <code>{active_subs_cnt}</code>)\n\n" + t
+                ),
+                kb,
             )
+            return True
         else:
-            await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "❌ Invalid or Deleted Bot Token!", "reply_markup": back_kb})
+            await send_clean_admin_card(token, chat_id, "❌ Invalid or Deleted Bot Token!", back_kb)
             return True
     elif pending == "edit_token":
         BOT_CONFIG["master_token"] = text_in
         save_db(sync_cloud=True)
         admin_pending_action.pop(ADMIN_ID, None)
-        await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "🔑 <b>Token Updated! Restarting...</b>", "parse_mode": "HTML"})
+        await send_clean_admin_card(token, chat_id, "🔑 <b>Token Updated! Restarting...</b>")
         os.environ["BOT_TOKEN"] = text_in
         os._exit(0)
 
     save_db(sync_cloud=True)
     admin_pending_action.pop(ADMIN_ID, None)
     t, kb = get_admin_panel()
-    await tg_async(token, "sendMessage", {"chat_id": chat_id, "text": "✅ <b>Updated Live!</b>\n\n" + t, "parse_mode": "HTML", "reply_markup": kb})
+    await send_clean_admin_card(token, chat_id, "✅ <b>Updated Live!</b>\n\n" + t, kb)
     return True
 
 
@@ -2910,10 +2944,7 @@ async def bot_polling_worker(
 
                                 if chat_id not in unlocked_groups:
                                     unlocked_groups.append(chat_id)
-                                    st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
-                                else:
-                                    st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
-
+                                st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
                                 save_db(sync_cloud=True)
 
                                 r_g = await tg_async(
@@ -2967,17 +2998,14 @@ async def bot_polling_worker(
                 first_name = sender.get("first_name", "Friend")
                 text_in = (msg.get("text") or "").strip()
 
-                # 1. If user is currently in Payment QR section, capture UTR / Screenshot directly as Subscription Request!
                 if is_private and await handle_user_payment_proof_submission(token, bot_id, bot_username, msg):
                     continue
 
-                # 2. Otherwise, forward any non-command private chat message to Admin Support Chat!
                 if is_private and uid and uid != ADMIN_ID and not text_in.startswith("/"):
                     is_menu_btn = text_in in ("🎁 My Reward", "📋 My Plan", "💎 Premium", "🛒 Buy Premium", "🔓 Unlock Access", "➕ Unlock More") or text_in.startswith("💎 ")
                     if not is_menu_btn:
                         await forward_user_chat_to_admin(token, bot_username, is_personal, msg)
 
-                # 3. Non-owners messaging a Personal Bot in private get Main Reply
                 if is_personal and is_private and uid != owner_id:
                     await send_main_media_reply(
                         token,
@@ -2989,7 +3017,6 @@ async def bot_polling_worker(
                     )
                     continue
 
-                # 4. Handle Personal Bot Bottom Menu Buttons (Owner Only):
                 if is_personal and is_private and uid == owner_id and text_in:
                     if text_in == "🎁 My Reward":
                         USER_PAYMENT_FLOW.pop(str(chat_id), None)
@@ -3022,7 +3049,6 @@ async def bot_polling_worker(
                             await deliver_premium_channel_videos(token, uid, bot_username, matched_cid, restart_from_zero=False)
                             continue
 
-                # 5. Handle /start commands
                 if text_in.startswith("/start"):
                     parts = text_in.split(maxsplit=1)
                     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -3048,7 +3074,6 @@ async def bot_polling_worker(
                             save_db(sync_cloud=True)
                         continue
 
-                    # MASTER BOT PRIVATE START:
                     if not is_personal and is_private:
                         existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                         if existing:
@@ -3065,7 +3090,6 @@ async def bot_polling_worker(
                             await send_managed_bot_prompt(token, chat_id, first_name, skip_existing_check=True)
                         continue
 
-                    # PERSONAL BOT PRIVATE START (Owner Only):
                     if is_personal and is_private and uid == owner_id:
                         USER_PAYMENT_FLOW.pop(str(chat_id), None)
                         await clear_previous_private_msgs(token, bot_id, chat_id, user_msg_id=msg_id)
@@ -3084,7 +3108,6 @@ async def bot_polling_worker(
                         )
                         continue
 
-                # In Master Bot private chat, if user already has a personal bot, show ONLY clean Reward Card
                 if not is_personal and is_private:
                     existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                     if existing:
@@ -3096,7 +3119,6 @@ async def bot_polling_worker(
                         )
                         continue
 
-                # Default: Reply with Main Media + Buttons
                 await send_main_media_reply(
                     token,
                     bot_id,
@@ -3138,6 +3160,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + CUMULATIVE REWARDS & MY REWARD MENU LIVE")
+    print("RAW MULTI-BOT + EXACT 10/10 DELIVERY & CLEAN ADMIN STARTED")
     print("==========================================================")
     asyncio.run(async_main())
