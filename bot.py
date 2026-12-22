@@ -40,7 +40,7 @@ BOT_CONFIG = {
     "bot_active": True,
     "premium_enabled": True,
     "ads_enabled": True,
-    "adsterra_direct_link": "https://www.profitablecpmrate.com/",  # Update live from /admin
+    "adsterra_direct_link": "https://www.profitablecpmrate.com/",
     "ad_watch_seconds": 15,
     "storage_channel_id": "-1006008169219",
     "caption_text": (
@@ -117,7 +117,7 @@ PENDING_PAYMENTS = {}     # {pay_id: {...}}
 ACTIVE_PREMIUM_MSGS = {}  # {str(user_id): [{"bot_token": str, "chat_id": int, "message_id": int}]}
 
 PERSISTENT_MENU_ANCHORS = {}  # {f"{bot_id}:{chat_id}": message_id}
-BOT_ID_CACHE = {}             # {token: {"id": int, "username": str}} -> SPEED BOOST!
+BOT_ID_CACHE = {}             # {token: {"id": int, "username": str}}
 ADMIN_CHAT_BRIDGE = {}
 ADMIN_ACTIVE_REPLY_TARGET = {}
 ADMIN_PANEL_MSGS = []
@@ -148,6 +148,10 @@ def format_ist_datetime(ts: float) -> str:
         return "N/A"
     dt = datetime.datetime.fromtimestamp(ts, tz=IST_TZ)
     return dt.strftime("%d %b %Y, %I:%M %p IST")
+
+
+def is_premium_enabled() -> bool:
+    return bool(BOT_CONFIG.get("premium_enabled", True))
 
 
 def build_serialized_state() -> dict:
@@ -181,6 +185,9 @@ def apply_loaded_state(data: dict):
     if "config" in data:
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
+        # Ensure premium_enabled defaults to True if missing in older backups
+        if "premium_enabled" not in saved_cfg:
+            saved_cfg["premium_enabled"] = True
         BOT_CONFIG.update(saved_cfg)
     FREE_VIDEOS = data.get("free_videos", [])
     if data.get("premium_channels"):
@@ -412,7 +419,6 @@ async def tg_async(token: str, method: str, payload: dict = None, timeout: int =
 
 
 async def get_cached_bot_id(token: str) -> int:
-    """Fast in-memory cache so we don't call getMe on every single button tap."""
     cached = BOT_ID_CACHE.get(token)
     if cached:
         return cached["id"]
@@ -619,6 +625,10 @@ async def send_clean_admin_card(token: str, chat_id: int, text: str, reply_marku
 
 
 async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_id: int, force_refresh: bool = False):
+    """
+    Guarantees the Personal Bot owner always has the persistent side-by-side bottom menu open.
+    Never deleted by `clear_previous_private_msgs`.
+    """
     key = f"{bot_id}:{owner_id}"
     existing_anchor = PERSISTENT_MENU_ANCHORS.get(key)
 
@@ -633,7 +643,7 @@ async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_
         "sendMessage",
         {
             "chat_id": owner_id,
-            "text": "👑 <b>Personal VIP Control Menu Active</b>\n<i>Use the bottom buttons anytime to open your rewards, VIP channels, or plans:</i>",
+            "text": "👑 <b>Personal VIP Menu Active</b>\n<i>Use the buttons below anytime to open your rewards, VIP channels, or plan:</i>",
             "parse_mode": "HTML",
             "reply_markup": build_personal_bot_bottom_keyboard(owner_id),
         },
@@ -1070,9 +1080,7 @@ ADSTERRA_MINI_APP_HTML = """
             min-width: 118px;
             text-align: center;
         }
-        .timer-done {
-            background: linear-gradient(135deg, #10b981, #059669);
-        }
+        .timer-done { background: linear-gradient(135deg, #10b981, #059669); }
         .progress-wrap {
             position: fixed;
             top: 60px;
@@ -1113,12 +1121,7 @@ ADSTERRA_MINI_APP_HTML = """
             justify-content: space-between;
             border-bottom: 1px solid rgba(255,255,255,0.05);
         }
-        .ad-frame {
-            width: 100%;
-            height: 360px;
-            border: none;
-            background: #0f172a;
-        }
+        .ad-frame { width: 100%; height: 360px; border: none; background: #0f172a; }
         .ad-btn {
             display: block;
             text-align: center;
@@ -1129,12 +1132,7 @@ ADSTERRA_MINI_APP_HTML = """
             font-size: 13px;
             font-weight: 700;
         }
-        .status-note {
-            text-align: center;
-            font-size: 13px;
-            color: #cbd5e1;
-            padding: 10px;
-        }
+        .status-note { text-align: center; font-size: 13px; color: #cbd5e1; padding: 10px; }
     </style>
 </head>
 <body>
@@ -1153,10 +1151,7 @@ ADSTERRA_MINI_APP_HTML = """
 
     <script>
         const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-        if (tg) {
-            tg.ready();
-            tg.expand();
-        }
+        if (tg) { tg.ready(); tg.expand(); }
 
         const directUrl = "{{ ad_url }}";
         const waitSec = {{ wait_sec }};
@@ -1184,10 +1179,8 @@ ADSTERRA_MINI_APP_HTML = """
             }
         }
 
-        // Load initial batch of vertical ads
         appendAdCards(4);
 
-        // Infinite vertical scroll
         window.addEventListener("scroll", () => {
             if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 400) {
                 appendAdCards(2);
@@ -1216,19 +1209,11 @@ ADSTERRA_MINI_APP_HTML = """
                 fetch("/api/verify-ad", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        uid: uid,
-                        bot_type: botType,
-                        bot_username: botUsername
-                    })
+                    body: JSON.stringify({ uid: uid, bot_type: botType, bot_username: botUsername })
                 }).then(() => {
-                    setTimeout(() => {
-                        if (tg) tg.close();
-                    }, 700);
+                    setTimeout(() => { if (tg) tg.close(); }, 700);
                 }).catch(() => {
-                    setTimeout(() => {
-                        if (tg) tg.close();
-                    }, 1000);
+                    setTimeout(() => { if (tg) tg.close(); }, 1000);
                 });
             }
         }, 1000);
@@ -1282,14 +1267,12 @@ def api_verify_ad():
 
 
 async def grant_ad_unlock_reward(user_id: int, bot_type: str, bot_username: str):
-    """Automatically unlocks +free_video_limit videos after 15-sec Adsterra Mini App closes & sends them!"""
     st = get_user_state(user_id)
     batch_add = BOT_CONFIG["free_video_limit"]
     st["has_reward"] = True
     st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + batch_add
     save_db(sync_cloud=True)
 
-    # Resolve target bot token (Personal Bot if user unlocked from Personal Bot, else Master Bot)
     target_token = BOT_CONFIG["master_token"]
     target_username = MASTER_BOT_USERNAME
     if bot_type == "personal":
@@ -1346,10 +1329,6 @@ def get_ads_mini_app_url(user_id: int, bot_username: str, is_personal: bool) -> 
 
 
 def build_two_unlock_row(user_id: int, bot_username: str, is_personal: bool, is_private: bool = True) -> list:
-    """
-    Returns the side-by-side unlock button pair:
-      [🎬 Watch & Unlock] (15-sec Adsterra Mini App) | [🔓 Share & Unlock] (Group add / Create Bot)
-    """
     share_url = (
         f"https://t.me/{bot_username}?startgroup=unlock"
         if is_personal
@@ -1389,11 +1368,11 @@ def build_main_keyboard(
             ],
             build_two_unlock_row(user_id, bot_username, is_personal=True, is_private=True),
         ]
-        if BOT_CONFIG.get("premium_enabled", True):
+        if is_premium_enabled():
             rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
         return {"inline_keyboard": rows}
 
-    # 2. Master Bot Private Dashboard (Now includes direct [💎 Premium] + [Watch & Unlock] | [Share & Unlock]!)
+    # 2. Master Bot (Public & Private) — ALWAYS includes direct [💎 Premium] button when enabled
     android_url = get_android_app_url()
     if is_private:
         btn1 = {"text": BOT_CONFIG["btn1_name"], "web_app": {"url": BOT_CONFIG["btn1_url"]}}
@@ -1406,7 +1385,7 @@ def build_main_keyboard(
         [btn1, btn2],
         build_two_unlock_row(user_id, bot_username, is_personal=False, is_private=is_private),
     ]
-    if is_private and BOT_CONFIG.get("premium_enabled", True):
+    if is_private and is_premium_enabled():
         rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
 
     return {"inline_keyboard": rows}
@@ -1428,13 +1407,12 @@ def build_free_video_card_keyboard(
 
     if has_more_free:
         r2 = [{"text": "⏭ Next Video", "callback_data": "next_free_videos"}]
-        if BOT_CONFIG.get("premium_enabled", True):
+        if is_premium_enabled():
             r2.append({"text": "💎 Premium", "callback_data": "open_premium_store"})
         rows.append(r2)
     else:
-        # On last unlocked video: show BOTH [🎬 Watch & Unlock] | [🔓 Share & Unlock]
         rows.append(build_two_unlock_row(user_id, bot_username, is_personal=is_personal, is_private=True))
-        if BOT_CONFIG.get("premium_enabled", True):
+        if is_premium_enabled():
             rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
 
     rows.append([{"text": "🔙 Back", "callback_data": "back_to_main_reward"}])
@@ -1448,7 +1426,7 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, user_id: in
     else:
         rows.append([{"text": "🔄 Watch Again From Start", "callback_data": f"prem_restart:{channel_id}"}])
 
-    if BOT_CONFIG.get("premium_enabled", True):
+    if is_premium_enabled():
         rows.append([{"text": "🛒 Buy Premium", "callback_data": "open_premium_store"}])
 
     rows.append(build_two_unlock_row(user_id, bot_username, is_personal=is_personal, is_private=True))
@@ -1457,6 +1435,7 @@ def build_premium_video_keyboard(channel_id: str, bot_username: str, user_id: in
 
 
 def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
+    """Side-by-side persistent bottom menu exclusively for Personal Bot owners."""
     active_subs = get_active_user_subscriptions(user_id)
     all_buttons = [{"text": "🎁 My Reward"}]
 
@@ -1464,7 +1443,7 @@ def build_personal_bot_bottom_keyboard(user_id: int) -> dict:
         ch_name = PREMIUM_CHANNELS.get(cid, {}).get("name", cid)
         all_buttons.append({"text": f"💎 {ch_name}"})
 
-    if BOT_CONFIG.get("premium_enabled", True):
+    if is_premium_enabled():
         all_buttons.append({"text": "💎 Premium"})
 
     all_buttons.append({"text": "📋 My Plan"})
@@ -1512,7 +1491,7 @@ async def send_master_reward_card(
         ],
         build_two_unlock_row(chat_id, p_username, is_personal=True, is_private=True),
     ]
-    if BOT_CONFIG.get("premium_enabled", True):
+    if is_premium_enabled():
         rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
 
     r1 = await tg_async(
@@ -1568,7 +1547,7 @@ async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: i
             )
 
     row1 = []
-    if BOT_CONFIG.get("premium_enabled", True):
+    if is_premium_enabled():
         row1.append({"text": "💎 Upgrade / Buy", "callback_data": "open_premium_store"})
     row1.append({"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"})
 
@@ -1595,7 +1574,7 @@ async def send_my_plan_invoice(token: str, bot_id: int, chat_id: int, user_id: i
 # PREMIUM STORE, PLANS, 5-MIN AUTO-DELETE QR & ADMIN APPROVAL
 # =========================================================
 async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
-    if not BOT_CONFIG.get("premium_enabled", True):
+    if not is_premium_enabled():
         return
 
     USER_PAYMENT_FLOW.pop(str(chat_id), None)
@@ -1635,7 +1614,7 @@ async def send_premium_channel_store(token: str, bot_id: int, chat_id: int):
 
 
 async def send_channel_plans_card(token: str, bot_id: int, chat_id: int, channel_id: str):
-    if not BOT_CONFIG.get("premium_enabled", True):
+    if not is_premium_enabled():
         return
     ch = PREMIUM_CHANNELS.get(channel_id)
     if not ch:
@@ -1689,7 +1668,7 @@ async def auto_expire_qr_after_5_mins(token: str, bot_id: int, chat_id: int, qr_
 
 
 async def send_payment_qr_card(token: str, bot_id: int, chat_id: int, channel_id: str, plan_idx: int):
-    if not BOT_CONFIG.get("premium_enabled", True):
+    if not is_premium_enabled():
         return
     ch = PREMIUM_CHANNELS.get(channel_id)
     if not ch or plan_idx >= len(ch.get("plans", [])):
@@ -1950,7 +1929,6 @@ async def deliver_free_reward_videos(
 
         sent_res = None
         if not is_personal:
-            # Master Bot direct instant send (no relay needed!)
             sent_res = await tg_async(
                 token,
                 "sendVideo",
@@ -2212,7 +2190,7 @@ async def prune_deleted_user_bots():
 def get_admin_panel():
     status_icon = "🟢 ON (Active)" if BOT_CONFIG["bot_active"] else "🔴 OFF (Paused)"
     toggle_label = "🔴 Turn Bot OFF" if BOT_CONFIG["bot_active"] else "🟢 Turn Bot ON"
-    prem_icon = "🟢 ENABLED" if BOT_CONFIG.get("premium_enabled", True) else "🔴 DISABLED"
+    prem_icon = "🟢 ENABLED" if is_premium_enabled() else "🔴 DISABLED"
     ads_icon = "🟢 ON" if BOT_CONFIG.get("ads_enabled", True) else "🔴 OFF"
     total_user_bots = sum(len(v) for v in USER_BOTS.values())
     total_prem_vids = sum(len(ch.get("videos", [])) for ch in PREMIUM_CHANNELS.values())
@@ -2291,7 +2269,7 @@ def get_admin_ads_menu():
 
 
 def get_admin_premium_menu():
-    prem_enabled = BOT_CONFIG.get("premium_enabled", True)
+    prem_enabled = is_premium_enabled()
     toggle_prem_btn = (
         "🔴 Disable Premium Section" if prem_enabled else "🟢 Enable Premium Section"
     )
@@ -2352,9 +2330,9 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         return
 
     if action == "toggle_premium":
-        BOT_CONFIG["premium_enabled"] = not BOT_CONFIG.get("premium_enabled", True)
+        BOT_CONFIG["premium_enabled"] = not is_premium_enabled()
         save_db(sync_cloud=True)
-        state_lbl = "ENABLED 🟢" if BOT_CONFIG["premium_enabled"] else "DISABLED 🔴"
+        state_lbl = "ENABLED 🟢" if is_premium_enabled() else "DISABLED 🔴"
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Premium Section {state_lbl}"})
         t, kb = get_admin_premium_menu()
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
@@ -3258,6 +3236,11 @@ async def bot_polling_worker(
                         USER_PAYMENT_FLOW.pop(str(c_chat_id), None)
                         await clear_user_premium_videos(uid)
                         await clear_previous_private_msgs(token, bot_id, c_chat_id)
+                        if not is_personal:
+                            existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=False)
+                            if existing:
+                                await send_master_reward_card(c_chat_id, first_name, existing["username"])
+                                continue
                         await send_main_media_reply(
                             token,
                             bot_id,
@@ -3414,12 +3397,12 @@ async def bot_polling_worker(
                         await send_my_plan_invoice(token, bot_id, chat_id, uid, first_name, bot_username)
                         continue
 
-                    if text_in in ("💎 Premium", "🛒 Buy Premium") and BOT_CONFIG.get("premium_enabled", True):
+                    if text_in in ("💎 Premium", "🛒 Buy Premium") and is_premium_enabled():
                         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
                         await send_premium_channel_store(token, bot_id, chat_id)
                         continue
 
-                    if text_in.startswith("💎 ") and BOT_CONFIG.get("premium_enabled", True):
+                    if text_in.startswith("💎 ") and is_premium_enabled():
                         selected_name = text_in[2:].strip().lower()
                         active_subs = get_active_user_subscriptions(uid)
                         matched_cid = None
@@ -3547,6 +3530,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + ADSTERRA MINI APP + DIRECT PREMIUM LIVE")
+    print("RAW MULTI-BOT + PREMIUM & PERSISTENT MENU ENGINE LIVE")
     print("==========================================================")
     asyncio.run(async_main())
