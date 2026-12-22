@@ -192,7 +192,6 @@ def apply_loaded_state(data: dict):
     if "config" in data:
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
-        # Force-keep premium visible on restore so stale false values never hide buttons
         saved_cfg["premium_enabled"] = True
         BOT_CONFIG.update(saved_cfg)
     if data.get("sponsor_ads"):
@@ -845,7 +844,7 @@ async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str
 
 
 # =========================================================
-# ADSTERRA MINI APP (NO AUTO-TIMER + EARLY EXIT DETECTION)
+# ADSTERRA MINI APP (SEPARATE ADSTERRA DISPLAY + SPONSOR BTN)
 # =========================================================
 web_app = Flask(__name__)
 
@@ -955,6 +954,7 @@ ADSTERRA_MINI_APP_HTML = """
             height: 290px;
             border: none;
             background: #0d1323;
+            display: block;
         }
         .ad-btn {
             display: flex;
@@ -1037,12 +1037,11 @@ ADSTERRA_MINI_APP_HTML = """
 
     <div class="feed" id="adFeed">
         <div class="hero-note">
-            ✨ Tap <b>Play & Unlock 5/10/15 Videos</b> on any sponsor card below.<br>
-            ⏱ Keep the sponsor site open for <b>{{ wait_sec }} seconds</b> — closing early fails the reward!
+            ✨ Tap <b>Play & Unlock 5/10/15 Videos</b> on any card below to visit the sponsor site.<br>
+            ⏱ Stay open for <b>{{ wait_sec }} seconds</b> — closing early fails the reward!
         </div>
     </div>
 
-    <!-- Verified Reward Popup Modal -->
     <div class="modal-backdrop" id="rewardModal">
         <div class="modal-card">
             <div class="modal-icon">▶️</div>
@@ -1063,6 +1062,7 @@ ADSTERRA_MINI_APP_HTML = """
         if (tg) { tg.ready(); tg.expand(); }
 
         const sponsors = {{ sponsors_json | safe }};
+        const adsterraDisplayUrl = "{{ adsterra_url }}";
         const waitSec = {{ wait_sec }};
         const uid = "{{ uid }}";
         const botType = "{{ bot_type }}";
@@ -1075,8 +1075,7 @@ ADSTERRA_MINI_APP_HTML = """
         const rewardModal = document.getElementById("rewardModal");
         const modalCountBadge = document.getElementById("modalCountBadge");
 
-        // Active sponsor visit state (for strict early-return failure detection)
-        let activeVisit = null; // { btn, amount, startedAt, intervalId }
+        let activeVisit = null;
 
         function updateUnlockedUI(newTotal) {
             totalUnlocked = newTotal;
@@ -1128,7 +1127,6 @@ ADSTERRA_MINI_APP_HTML = """
             rewardModal.classList.add("open");
         }
 
-        // Detect when user closes the sponsor site and returns to Mini App BEFORE 15 seconds!
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState === "visible" && activeVisit) {
                 const elapsedSec = (Date.now() - activeVisit.startedAt) / 1000;
@@ -1151,7 +1149,7 @@ ADSTERRA_MINI_APP_HTML = """
             }
         });
 
-        function startCardSponsorTimer(btnEl, url, amount) {
+        function startCardSponsorTimer(btnEl, sponsorUrl, amount) {
             if (activeVisit) {
                 failActiveVisit("Switched offer early");
             }
@@ -1159,10 +1157,11 @@ ADSTERRA_MINI_APP_HTML = """
             btnEl.classList.remove("ad-btn-failed", "ad-btn-done");
             btnEl.classList.add("ad-btn-running");
 
+            // ONLY the button click opens the Sponsor URL externally
             if (tg && tg.openLink) {
-                tg.openLink(url);
+                tg.openLink(sponsorUrl);
             } else {
-                window.open(url, "_blank");
+                window.open(sponsorUrl, "_blank");
             }
 
             const startedAt = Date.now();
@@ -1189,14 +1188,16 @@ ADSTERRA_MINI_APP_HTML = """
                 btn.type = "button";
                 btn.className = "ad-btn";
                 btn.innerText = "▶️ Play & Unlock " + sp.reward + " Videos";
+                // Button opens the SPONSOR URL separately
                 btn.onclick = () => startCardSponsorTimer(btn, sp.url, sp.reward);
 
+                // Card iframe displays ONLY the ADSTERRA ad URL (never the blocked sponsor URL)
                 card.innerHTML = `
                     <div class="ad-header">
                         <span>${sp.title || ("SPONSOR OFFER #" + (idx + 1))}</span>
                         <span class="ad-badge">+${sp.reward} VIDEOS</span>
                     </div>
-                    <iframe class="ad-frame" src="${sp.url}" loading="lazy" sandbox="allow-scripts allow-same-origin allow-popups allow-forms"></iframe>
+                    <iframe class="ad-frame" src="${adsterraDisplayUrl}" loading="lazy" referrerpolicy="no-referrer-when-downgrade" sandbox="allow-scripts allow-same-origin allow-popups allow-forms"></iframe>
                 `;
                 card.appendChild(btn);
                 feed.appendChild(card);
@@ -1239,14 +1240,16 @@ def ads_mini_app():
     bot_username = request.args.get("bot_username", MASTER_BOT_USERNAME)
     wait_sec = max(5, int(BOT_CONFIG.get("ad_watch_seconds", 15)))
     current_total = get_user_state(int(uid)).get("total_free_unlocked", 0) if uid.isdigit() else 0
+    adsterra_url = BOT_CONFIG.get("adsterra_direct_link") or "https://www.profitablecpmrate.com/"
 
     sponsors_list = list(SPONSOR_ADS)
     if not sponsors_list:
-        sponsors_list = [{"title": "Sponsor Offer", "url": BOT_CONFIG.get("adsterra_direct_link", "https://www.profitablecpmrate.com/"), "reward": 5}]
+        sponsors_list = [{"title": "Sponsor Offer", "url": adsterra_url, "reward": 5}]
 
     return render_template_string(
         ADSTERRA_MINI_APP_HTML,
         sponsors_json=json.dumps(sponsors_list),
+        adsterra_url=adsterra_url,
         wait_sec=wait_sec,
         uid=uid,
         bot_type=bot_type,
@@ -1338,11 +1341,15 @@ def build_two_unlock_row(user_id: int, bot_username: str, is_personal: bool, is_
     ads_url = get_ads_mini_app_url(user_id, bot_username, is_personal)
 
     row = []
-    if is_private and BOT_CONFIG.get("ads_enabled", True):
-        if RENDER_APP_URL:
-            row.append({"text": "🎬 Watch & Unlock", "web_app": {"url": ads_url}})
+    if BOT_CONFIG.get("ads_enabled", True):
+        if is_private:
+            if RENDER_APP_URL:
+                row.append({"text": "🎬 Watch & Unlock", "web_app": {"url": ads_url}})
+            else:
+                row.append({"text": "🎬 Watch & Unlock", "url": ads_url})
         else:
-            row.append({"text": "🎬 Watch & Unlock", "url": ads_url})
+            # In Groups, Telegram doesn't allow web_app buttons -> open Master Bot deep-link to Watch & Unlock
+            row.append({"text": "🎬 Watch & Unlock", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=watch_unlock"})
 
     if not is_private:
         row.append({"text": "🔓 Share & Unlock", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"})
@@ -1377,8 +1384,12 @@ def build_main_keyboard(
         [btn1, btn2],
         build_two_unlock_row(user_id, bot_username, is_personal=False, is_private=is_private),
     ]
-    if is_private and BOT_CONFIG.get("premium_enabled", True):
-        rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
+    if BOT_CONFIG.get("premium_enabled", True):
+        if is_private:
+            rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
+        else:
+            # In Groups, open Master Bot deep-link directly to Premium Store
+            rows.append([{"text": "💎 Premium", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=premium"}])
 
     return {"inline_keyboard": rows}
 
@@ -1730,7 +1741,7 @@ async def deliver_premium_channel_videos(token: str, user_id: int, bot_username:
 
 
 # =========================================================
-# ADMIN CONTROL PANEL (WITH UNLIMITED SPONSOR URL MANAGER)
+# ADMIN CONTROL PANEL
 # =========================================================
 async def prune_deleted_user_bots():
     changed = False
@@ -1780,6 +1791,7 @@ def get_admin_ads_menu():
         "📺 <b>ADSTERRA & UNLIMITED SPONSORS MANAGER</b>\n",
         f"• <b>Ads Status:</b> {'🟢 ENABLED' if BOT_CONFIG.get('ads_enabled', True) else '🔴 DISABLED'}",
         f"• <b>Adsterra API Token:</b> <code>{BOT_CONFIG.get('adsterra_api_token') or 'Not Set'}</code>",
+        f"• <b>Adsterra Display URL:</b> <code>{BOT_CONFIG.get('adsterra_direct_link') or 'Not Set'}</code>",
         f"• <b>Total Sponsor URLs:</b> <code>{len(SPONSOR_ADS)}</code>\n",
     ]
     for i, sp in enumerate(SPONSOR_ADS[:10], 1):
@@ -1788,7 +1800,7 @@ def get_admin_ads_menu():
         "inline_keyboard": [
             [{"text": "🔴 Disable Ads" if BOT_CONFIG.get("ads_enabled", True) else "🟢 Enable Ads", "callback_data": "adm:toggle_ads"}],
             [{"text": "➕ Add Sponsor URL", "callback_data": "adm:add_sponsor"}, {"text": "🗑 Clear All Sponsors", "callback_data": "adm:clear_sponsors"}],
-            [{"text": "🔑 Set Adsterra API Token", "callback_data": "adm:edit_ad_token"}, {"text": "🔗 Default Adsterra URL", "callback_data": "adm:edit_ad_link"}],
+            [{"text": "🔑 Set Adsterra API Token", "callback_data": "adm:edit_ad_token"}, {"text": "🔗 Set Adsterra Display URL", "callback_data": "adm:edit_ad_link"}],
             [{"text": "🔙 Back to Admin Panel", "callback_data": "adm:back"}],
         ]
     }
@@ -1857,7 +1869,7 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
     elif action in ("add_sponsor", "edit_ad_token", "edit_ad_link", "upload_free", "edit_caption", "edit_image", "edit_video", "edit_apk", "edit_upi_qr", "edit_channel", "edit_limits", "add_pbot", "new_pch"):
         admin_pending_action[ADMIN_ID] = action
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
-        hint = "Send as: <code>Title | https://url.com | 10</code>" if action == "add_sponsor" else f"✍️ Send new value for <b>{action}</b>:"
+        hint = "Send as: <code>Title | https://sponsor-url.com | 10</code>" if action == "add_sponsor" else f"✍️ Send new value for <b>{action}</b>:"
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": hint, "parse_mode": "HTML", "reply_markup": back_kb})
     elif action in ("up_pch", "pl_pch") and len(parts) > 2:
         admin_pending_action[ADMIN_ID] = f"{action}:{parts[2]}"
@@ -2119,7 +2131,7 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
 
                 if "my_chat_member" in upd:
                     mcm = upd["my_chat_member"]
-                    chat, adder = mcm.get("chat", {}), mcm.get("from", {})
+                    chat = mcm.get("chat", {})
                     if chat.get("type") in ("group", "supergroup"):
                         if mcm.get("new_chat_member", {}).get("status") in ("member", "administrator"):
                             register_bot_in_group(chat["id"], bot_id, is_personal=is_personal)
@@ -2168,7 +2180,27 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
                         continue
 
                 if text_in.startswith("/start"):
+                    parts = text_in.split(maxsplit=1)
+                    arg = parts[1].strip() if len(parts) > 1 else ""
+
                     if not is_personal and is_private:
+                        if arg == "premium":
+                            await send_premium_channel_store(token, bot_id, chat_id)
+                            continue
+                        if arg == "watch_unlock":
+                            ads_url = get_ads_mini_app_url(uid, bot_username, is_personal=False)
+                            await tg_async(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": "🎬 <b>Tap below to open Watch & Unlock Ads Mini App:</b>",
+                                    "parse_mode": "HTML",
+                                    "reply_markup": {"inline_keyboard": [[{"text": "🎬 Watch & Unlock", "web_app": {"url": ads_url}}]]},
+                                },
+                            )
+                            continue
+
                         existing = await ensure_user_existing_personal_bot(uid, notify_if_deleted=True)
                         if existing:
                             await send_master_reward_card(chat_id, first_name, existing["username"], user_msg_id_to_delete=msg_id)
@@ -2205,6 +2237,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + ADSTERRA SPONSOR VERIFICATION ENGINE LIVE")
+    print("RAW MULTI-BOT + SEPARATE ADSTERRA & SPONSOR ENGINE LIVE")
     print("==========================================================")
     asyncio.run(async_main())
