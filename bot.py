@@ -42,7 +42,7 @@ BOT_CONFIG = {
     "ads_enabled": True,
     "adsterra_direct_link": "https://www.profitablecpmrate.com/",
     "adsterra_api_token": "",
-    "adsterra_banner_code": "",   # Optional Adsterra JS / Native Banner HTML snippet
+    "adsterra_banner_code": "",
     "ad_watch_seconds": 15,
     "storage_channel_id": "-1006008169219",
     "caption_text": (
@@ -134,6 +134,7 @@ ADMIN_ACTIVE_REPLY_TARGET = {}
 ADMIN_PANEL_MSGS = []
 
 RUNNING_TOKENS = set()
+STOPPED_TOKENS = set()    # Tokens manually stopped by Admin from Bot List / Restore panel
 PROCESSED_BOT_IDS = set()
 GROUP_BOT_MEMBERS = {}
 GROUP_LAST_MSG = {}
@@ -185,11 +186,12 @@ def build_serialized_state() -> dict:
         "user_bots": USER_BOTS,
         "user_states": USER_STATES,
         "user_subscriptions": USER_SUBSCRIPTIONS,
+        "stopped_tokens": list(STOPPED_TOKENS),
     }
 
 
 def apply_loaded_state(data: dict):
-    global FREE_VIDEOS, PREMIUM_CHANNELS, USER_BOTS, USER_STATES, USER_SUBSCRIPTIONS, SPONSOR_ADS
+    global FREE_VIDEOS, PREMIUM_CHANNELS, USER_BOTS, USER_STATES, USER_SUBSCRIPTIONS, SPONSOR_ADS, STOPPED_TOKENS
     if "config" in data:
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
@@ -203,6 +205,7 @@ def apply_loaded_state(data: dict):
     USER_BOTS = data.get("user_bots", {})
     USER_STATES = data.get("user_states", {})
     USER_SUBSCRIPTIONS = data.get("user_subscriptions", {})
+    STOPPED_TOKENS = set(data.get("stopped_tokens", []))
 
 
 def save_db(sync_cloud: bool = False):
@@ -330,6 +333,14 @@ def find_owner_id_by_bot_token_or_id(token: str = "", bot_id: int = 0) -> int | 
         if (token and st.get("active_personal_token") == token) or (bot_id and st.get("active_personal_bot_id") == bot_id):
             return int(uid_str)
     return None
+
+
+def find_bot_record_by_id(bot_id: int) -> tuple[int | None, dict | None]:
+    for uid_str, bots in USER_BOTS.items():
+        for b in bots:
+            if int(b.get("bot_id", 0)) == int(bot_id):
+                return int(uid_str), b
+    return None, None
 
 
 def cleanup_memory():
@@ -757,6 +768,8 @@ async def ensure_user_existing_personal_bot(user_id: int, notify_if_deleted: boo
 
     if valid_bots:
         latest = valid_bots[-1]
+        if latest["token"] in STOPPED_TOKENS:
+            return latest
         if latest["token"] in RUNNING_TOKENS:
             return latest
         me_check = await tg_async(latest["token"], "getMe")
@@ -777,7 +790,8 @@ async def ensure_user_existing_personal_bot(user_id: int, notify_if_deleted: boo
             st["active_personal_username"] = bot_info["username"]
             st["active_personal_token"] = token
             save_db(sync_cloud=True)
-            asyncio.create_task(bot_polling_worker(token, owner_id=user_id, bot_username=bot_info["username"], is_personal=True, drop_old=False))
+            if token not in STOPPED_TOKENS:
+                asyncio.create_task(bot_polling_worker(token, owner_id=user_id, bot_username=bot_info["username"], is_personal=True, drop_old=False))
             return rec
     return None
 
@@ -841,7 +855,7 @@ async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str
 
 
 # =========================================================
-# DUAL-REVENUE ADSTERRA MINI APP (ADSTERRA INSIDE CARD + SEPARATE SPONSOR URL ON BUTTON!)
+# DUAL-REVENUE ADSTERRA MINI APP (UNLIMITED VERTICAL AD CARDS)
 # =========================================================
 web_app = Flask(__name__)
 
@@ -953,20 +967,12 @@ ADSTERRA_MINI_APP_HTML = """
             display: flex;
             align-items: center;
             justify-content: center;
-            position: relative;
         }
         .ad-frame {
             width: 100%;
             height: 260px;
             border: none;
             background: #0d1323;
-        }
-        .ad-placeholder {
-            padding: 26px 18px;
-            text-align: center;
-            color: #94a3b8;
-            font-size: 12.5px;
-            line-height: 1.5;
         }
         .ad-btn {
             display: flex;
@@ -1074,13 +1080,13 @@ ADSTERRA_MINI_APP_HTML = """
         if (tg) { tg.ready(); tg.expand(); }
 
         const sponsors = {{ sponsors_json | safe }};
-        const adsterraDirectUrl = "{{ adsterra_url }}";
         const waitSec = {{ wait_sec }};
         const uid = "{{ uid }}";
         const botType = "{{ bot_type }}";
         const botUsername = "{{ bot_username }}";
 
         let totalUnlocked = {{ current_total }};
+        let renderedCount = 0;
         const feed = document.getElementById("adFeed");
         const unlockedCounter = document.getElementById("unlockedCounter");
         const topCount = document.getElementById("topCount");
@@ -1164,7 +1170,6 @@ ADSTERRA_MINI_APP_HTML = """
             btnEl.classList.remove("ad-btn-failed", "ad-btn-done");
             btnEl.classList.add("ad-btn-running");
 
-            // ONLY opens the separate Sponsor URL when the user clicks the button!
             if (tg && tg.openLink) {
                 tg.openLink(sponsorUrl);
             } else {
@@ -1186,25 +1191,26 @@ ADSTERRA_MINI_APP_HTML = """
             btnEl.innerText = "⏳ Stay on sponsor site... " + waitSec + "s left";
         }
 
-        function renderSponsors() {
+        function appendSponsorBatch(batchSize) {
             const cacheBust = Date.now();
-            sponsors.forEach((sp, idx) => {
+            for (let i = 0; i < batchSize; i++) {
+                const idx = renderedCount;
+                renderedCount++;
+                const sp = sponsors[idx % sponsors.length];
                 const card = document.createElement("div");
                 card.className = "ad-card";
 
                 const header = document.createElement("div");
                 header.className = "ad-header";
-                header.innerHTML = `<span>${sp.title || ("AD OFFER #" + (idx + 1))}</span><span class="ad-badge">+${sp.reward} VIDEOS</span>`;
+                header.innerHTML = `<span>${sp.title || ("AD OFFER #" + renderedCount)} (#${renderedCount})</span><span class="ad-badge">+${sp.reward} VIDEOS</span>`;
                 card.appendChild(header);
 
-                // Card BODY always displays Adsterra Ad Slot (never the blocked sponsor URL!)
                 const adBody = document.createElement("div");
                 adBody.className = "ad-body";
-                const frameSrc = `/ad-slot?idx=${idx + 1}&cb=${cacheBust + idx}`;
+                const frameSrc = `/ad-slot?idx=${renderedCount}&cb=${cacheBust + renderedCount}`;
                 adBody.innerHTML = `<iframe class="ad-frame" src="${frameSrc}" loading="lazy" sandbox="allow-scripts allow-same-origin allow-popups allow-forms"></iframe>`;
                 card.appendChild(adBody);
 
-                // Card BUTTON opens the separate Admin-added Sponsor URL!
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.className = "ad-btn";
@@ -1213,10 +1219,20 @@ ADSTERRA_MINI_APP_HTML = """
                 card.appendChild(btn);
 
                 feed.appendChild(card);
-            });
+            }
         }
 
-        renderSponsors();
+        // Start with 10 rotating Adsterra cards immediately (and load 5 more on infinite scroll!)
+        appendSponsorBatch(Math.max(10, sponsors.length));
+        let scrollLocked = false;
+        window.addEventListener("scroll", () => {
+            if (scrollLocked) return;
+            if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 400) {
+                scrollLocked = true;
+                appendSponsorBatch(5);
+                setTimeout(() => { scrollLocked = false; }, 350);
+            }
+        });
 
         async function playNowAndClose() {
             try {
@@ -1433,7 +1449,6 @@ def build_main_keyboard(
     is_personal: bool = False,
     owner_id: int = 0,
 ) -> dict:
-    # 1. Personal Bot Owner Private Dashboard
     if is_personal and is_private and user_id == owner_id:
         rows = [
             [{"text": "📋 My Plan", "callback_data": "my_plan_invoice"}, {"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}],
@@ -1443,7 +1458,6 @@ def build_main_keyboard(
             rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
         return {"inline_keyboard": rows}
 
-    # 2. Master Bot Private & GROUP Replies (Both include Watch & Unlock + Share & Unlock + Premium!)
     android_url = get_android_app_url()
     btn1 = {"text": BOT_CONFIG["btn1_name"], "web_app": {"url": BOT_CONFIG["btn1_url"]}} if is_private else {"text": BOT_CONFIG["btn1_name"], "url": BOT_CONFIG["btn1_url"]}
     btn2 = {"text": BOT_CONFIG["btn2_name"], "url": android_url}
@@ -1808,13 +1822,16 @@ async def deliver_premium_channel_videos(token: str, user_id: int, bot_username:
 
 
 # =========================================================
-# ADMIN CONTROL PANEL (UNLIMITED SPONSORS + ADSTERRA BANNER/JS)
+# ADMIN CONTROL PANEL (BOT LIST + ONE-CLICK RESTORE/STOP + MASTER TOKEN)
 # =========================================================
 async def prune_deleted_user_bots():
     changed = False
     for uid_str in list(USER_BOTS.keys()):
         alive = []
         for b in USER_BOTS[uid_str]:
+            if b.get("token") in STOPPED_TOKENS:
+                alive.append(b)
+                continue
             me = await tg_async(b["token"], "getMe")
             if is_token_revoked_or_deleted(me):
                 changed = True
@@ -1830,12 +1847,13 @@ async def prune_deleted_user_bots():
 
 
 def get_admin_panel():
+    total_bots = sum(len(v) for v in USER_BOTS.values())
     text = (
         "🛠 <b>MASTER ADMIN CONTROL PANEL</b>\n"
         f"👤 <b>Admin ID:</b> <code>{ADMIN_ID}</code>\n"
         f"📡 <b>Bot:</b> {'🟢 ON' if BOT_CONFIG['bot_active'] else '🔴 OFF'} | <b>Premium:</b> {'🟢 ON' if BOT_CONFIG.get('premium_enabled', True) else '🔴 OFF'}\n"
         f"📺 <b>Sponsors:</b> <code>{len(SPONSOR_ADS)}</code> URLs | <b>Free Videos:</b> <code>{len(FREE_VIDEOS)}</code>\n"
-        f"🤖 <b>Active Personal Bots:</b> <code>{sum(len(v) for v in USER_BOTS.values())}</code>\n\n"
+        f"🤖 <b>Personal Bots:</b> <code>{total_bots}</code> (Live: <code>{len([t for t in RUNNING_TOKENS if t != BOT_CONFIG['master_token']])}</code>)\n\n"
         "👇 <b>Tap any option to manage:</b>"
     )
     kb = {
@@ -1846,11 +1864,44 @@ def get_admin_panel():
             [{"text": "💳 Edit UPI ID & QR", "callback_data": "adm:edit_upi_qr"}, {"text": "📢 Storage Channel ID", "callback_data": "adm:edit_channel"}],
             [{"text": "🎬 Upload Free Videos", "callback_data": "adm:upload_free"}, {"text": "💎 Premium Mgmt & Upload", "callback_data": "adm:prem_menu"}],
             [{"text": "📺 Adsterra & Sponsors", "callback_data": "adm:ads_menu"}, {"text": "🔢 Batch Limits", "callback_data": "adm:edit_limits"}],
-            [{"text": f"🤖 Users Bot List ({sum(len(v) for v in USER_BOTS.values())})", "callback_data": "adm:user_bots"}, {"text": "➕ Restore Personal Bot", "callback_data": "adm:add_pbot"}],
-            [{"text": "❌ Close Panel", "callback_data": "adm:close"}],
+            [{"text": f"🤖 Users Bot List ({total_bots})", "callback_data": "adm:user_bots"}, {"text": "➕ Restore Personal Bot", "callback_data": "adm:add_pbot"}],
+            [{"text": "🔑 Change Bot Token", "callback_data": "adm:edit_token"}, {"text": "❌ Close Panel", "callback_data": "adm:close"}],
         ]
     }
     return text, kb
+
+
+def get_admin_user_bots_view(show_restore_prompt: bool = False):
+    lines = ["🤖 <b>PERSONAL BOTS LIST & CONTROLS</b>\n"]
+    buttons = []
+    count = 0
+    for uid_str, bots in USER_BOTS.items():
+        for b in bots:
+            count += 1
+            b_id = b.get("bot_id", 0)
+            b_tok = b.get("token", "")
+            is_live = (b_tok in RUNNING_TOKENS) and (b_tok not in STOPPED_TOKENS)
+            status_lbl = "🟢 LIVE" if is_live else "🔴 STOPPED"
+            lines.append(
+                f"<b>{count}. @{b.get('username')}</b> [{status_lbl}]\n"
+                f"   • <b>Owner ID:</b> <code>{uid_str}</code>\n"
+                f"   • <b>Token:</b> <code>{b_tok}</code>\n"
+            )
+            if is_live:
+                buttons.append([{"text": f"⏹ Stop @{b.get('username')}", "callback_data": f"adm:bot_stop:{b_id}"}])
+            else:
+                buttons.append([{"text": f"▶️ Restore @{b.get('username')}", "callback_data": f"adm:bot_start:{b_id}"}])
+
+    if count == 0:
+        lines.append("<i>No personal bots found yet.</i>")
+
+    if show_restore_prompt:
+        lines.append(
+            "\n➕ <b>Manual Restore:</b> Send <code>OwnerUserID | BotToken</code> below to add & start a bot token."
+        )
+
+    buttons.append([{"text": "🔄 Refresh List", "callback_data": "adm:user_bots"}, {"text": "🔙 Back", "callback_data": "adm:back"}])
+    return "\n".join(lines)[:4000], {"inline_keyboard": buttons}
 
 
 def get_admin_ads_menu():
@@ -1925,6 +1976,36 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
         t, kb = get_admin_premium_menu()
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+    elif action == "user_bots":
+        admin_pending_action.pop(ADMIN_ID, None)
+        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Loaded personal bots!"})
+        t, kb = get_admin_user_bots_view(show_restore_prompt=False)
+        await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+    elif action == "add_pbot":
+        admin_pending_action[ADMIN_ID] = "add_pbot"
+        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+        t, kb = get_admin_user_bots_view(show_restore_prompt=True)
+        await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+    elif action == "bot_stop" and len(parts) > 2:
+        target_bid = int(parts[2])
+        _, rec = find_bot_record_by_id(target_bid)
+        if rec and rec.get("token"):
+            STOPPED_TOKENS.add(rec["token"])
+            RUNNING_TOKENS.discard(rec["token"])
+            save_db(sync_cloud=True)
+            await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"⏹ Stopped @{rec.get('username')}"})
+        t, kb = get_admin_user_bots_view(show_restore_prompt=(admin_pending_action.get(ADMIN_ID) == "add_pbot"))
+        await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
+    elif action == "bot_start" and len(parts) > 2:
+        target_bid = int(parts[2])
+        owner_uid, rec = find_bot_record_by_id(target_bid)
+        if rec and rec.get("token") and owner_uid:
+            STOPPED_TOKENS.discard(rec["token"])
+            save_db(sync_cloud=True)
+            asyncio.create_task(bot_polling_worker(rec["token"], owner_id=owner_uid, bot_username=rec.get("username", ""), is_personal=True, drop_old=False))
+            await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"▶️ Restored @{rec.get('username')}"})
+        t, kb = get_admin_user_bots_view(show_restore_prompt=(admin_pending_action.get(ADMIN_ID) == "add_pbot"))
+        await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": t, "parse_mode": "HTML", "reply_markup": kb})
     elif action == "back":
         admin_pending_action.pop(ADMIN_ID, None)
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
@@ -1934,13 +2015,15 @@ async def handle_admin_callback(token: str, chat_id: int, message_id: int, cb_id
         admin_pending_action.pop(ADMIN_ID, None)
         ADMIN_PANEL_MSGS.clear()
         await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-    elif action in ("add_sponsor", "edit_ad_banner", "edit_ad_token", "edit_ad_link", "upload_free", "edit_caption", "edit_image", "edit_video", "edit_apk", "edit_upi_qr", "edit_channel", "edit_limits", "add_pbot", "new_pch"):
+    elif action in ("add_sponsor", "edit_ad_banner", "edit_ad_token", "edit_ad_link", "upload_free", "edit_caption", "edit_image", "edit_video", "edit_apk", "edit_upi_qr", "edit_channel", "edit_limits", "edit_token", "new_pch"):
         admin_pending_action[ADMIN_ID] = action
         await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
         if action == "add_sponsor":
-            hint = "➕ <b>Just paste any Sponsor URL</b> (it will automatically append without removing previous URLs!).\n\n<i>Optional format:</i> <code>Title | https://url.com | 10</code>"
+            hint = "➕ <b>Just paste any Sponsor URL</b> (automatically appends without removing previous URLs!).\n\n<i>Optional format:</i> <code>Title | https://url.com | 10</code>"
         elif action == "edit_ad_banner":
             hint = "🧩 <b>Paste your Adsterra Banner / Native Banner HTML/JS snippet:</b>"
+        elif action == "edit_token":
+            hint = f"🔑 <b>CURRENT MASTER TOKEN:</b>\n<code>{BOT_CONFIG['master_token']}</code>\n\n✍️ <b>Send new Master Bot Token:</b>"
         else:
             hint = f"✍️ Send new value for <b>{action}</b>:"
         await tg_async(token, "editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": hint, "parse_mode": "HTML", "reply_markup": back_kb})
@@ -2008,7 +2091,6 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         return False
 
     if pending == "add_sponsor":
-        # Supports plain pasted URL OR "Title | URL | Reward" — always appends without removing old URLs!
         reward_tiers = [5, 10, 15]
         auto_reward = reward_tiers[len(SPONSOR_ADS) % len(reward_tiers)]
         if "|" in text_in:
@@ -2027,6 +2109,45 @@ async def process_admin_message(token: str, msg: dict) -> bool:
         t, kb = get_admin_ads_menu()
         await send_clean_admin_card(token, chat_id, f"✅ <b>Appended Sponsor: {title} (+{reward} videos)!</b>\n\n" + t, kb)
         return True
+    elif pending == "add_pbot":
+        if "|" in text_in:
+            owner_part, p_tok = [x.strip() for x in text_in.split("|", 1)]
+            target_owner_id = int(owner_part) if owner_part.isdigit() else ADMIN_ID
+        else:
+            p_tok = text_in.strip()
+            target_owner_id = None
+
+        if p_tok == BOT_CONFIG["master_token"]:
+            await send_clean_admin_card(token, chat_id, "⚠️ That is the Master Bot token!", back_kb)
+            return True
+
+        me_res = await tg_async(p_tok, "getMe")
+        if me_res.get("ok"):
+            b_user, b_name, b_id = me_res["result"]["username"], me_res["result"]["first_name"], me_res["result"]["id"]
+            if target_owner_id is None:
+                found_owner = find_owner_id_by_bot_token_or_id(token=p_tok, bot_id=b_id)
+                target_owner_id = found_owner if found_owner else ADMIN_ID
+            STOPPED_TOKENS.discard(p_tok)
+            USER_BOTS[str(target_owner_id)] = [{"bot_id": b_id, "token": p_tok, "username": b_user, "name": b_name}]
+            st = get_user_state(target_owner_id)
+            st["has_reward"] = True
+            st["active_personal_bot_id"], st["active_personal_username"], st["active_personal_token"] = b_id, b_user, p_tok
+            save_db(sync_cloud=True)
+            asyncio.create_task(bot_polling_worker(p_tok, target_owner_id, b_user, is_personal=True, drop_old=False))
+            admin_pending_action.pop(ADMIN_ID, None)
+            t, kb = get_admin_user_bots_view(show_restore_prompt=False)
+            await send_clean_admin_card(token, chat_id, f"✅ <b>Restored @{b_user}!</b>\n\n" + t, kb)
+            return True
+        else:
+            await send_clean_admin_card(token, chat_id, "❌ Invalid or Deleted Bot Token!", back_kb)
+            return True
+    elif pending == "edit_token":
+        BOT_CONFIG["master_token"] = text_in
+        save_db(sync_cloud=True)
+        admin_pending_action.pop(ADMIN_ID, None)
+        await send_clean_admin_card(token, chat_id, "🔑 <b>Master Bot Token Updated! Restarting...</b>")
+        os.environ["BOT_TOKEN"] = text_in
+        os._exit(0)
     elif pending == "edit_ad_banner":
         BOT_CONFIG["adsterra_banner_code"] = text_in
     elif pending == "edit_ad_token":
@@ -2122,6 +2243,7 @@ async def process_managed_bot_creation(update_obj: dict):
 
     actual_username = verified_info.get("username") or bot_data.get("username", "")
     st = get_user_state(user_id)
+    STOPPED_TOKENS.discard(new_token)
     USER_BOTS[str(user_id)] = [{"bot_id": new_bot_id, "token": new_token, "username": actual_username, "name": bot_data.get("first_name", "Personal Bot"), "owner_name": first_name}]
     st["has_reward"] = True
     if st.get("total_free_unlocked", 0) <= 0:
@@ -2134,9 +2256,11 @@ async def process_managed_bot_creation(update_obj: dict):
 
 
 # =========================================================
-# UNIVERSAL POLLING WORKER
+# UNIVERSAL POLLING WORKER (WITH STOP/RESTORE SUPPORT)
 # =========================================================
 async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", is_personal: bool = False, drop_old: bool = False):
+    if is_personal and token in STOPPED_TOKENS:
+        return
     if token in RUNNING_TOKENS:
         return
     RUNNING_TOKENS.add(token)
@@ -2157,8 +2281,14 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
 
     offset = 0
     while True:
+        # Stop cleanly if Admin clicked Stop Bot!
+        if is_personal and token in STOPPED_TOKENS:
+            RUNNING_TOKENS.discard(token)
+            logger.info("POLLING STOPPED BY ADMIN -> @%s", bot_username)
+            break
+
         try:
-            updates_res = await tg_async(token, "getUpdates", {"offset": offset, "timeout": 20, "allowed_updates": ALL_ALLOWED_UPDATES}, timeout=25)
+            updates_res = await tg_async(token, "getUpdates", {"offset": offset, "timeout": 15, "allowed_updates": ALL_ALLOWED_UPDATES}, timeout=20)
             if not updates_res.get("ok"):
                 if is_personal and is_token_revoked_or_deleted(updates_res):
                     await handle_personal_bot_deleted(owner_id, token, bot_username, notify_user=True)
@@ -2304,7 +2434,7 @@ async def async_main():
 
     for uid_str, bots in list(USER_BOTS.items()):
         for b in bots:
-            if b.get("token") and b["token"] != BOT_CONFIG["master_token"]:
+            if b.get("token") and b["token"] != BOT_CONFIG["master_token"] and b["token"] not in STOPPED_TOKENS:
                 asyncio.create_task(bot_polling_worker(b["token"], owner_id=int(uid_str), bot_username=b["username"], is_personal=True, drop_old=False))
 
     await bot_polling_worker(BOT_CONFIG["master_token"], owner_id=ADMIN_ID, is_personal=False, drop_old=True)
@@ -2313,6 +2443,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + DUAL-REVENUE ADSTERRA & SPONSORS LIVE")
+    print("RAW MULTI-BOT + ONE-CLICK BOT RESTORE/STOP & ADS LIVE")
     print("==========================================================")
     asyncio.run(async_main())
