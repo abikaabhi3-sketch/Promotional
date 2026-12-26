@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import gc
 import json
 import logging
 import os
@@ -17,7 +18,6 @@ from flask import Flask, jsonify, render_template_string, request
 MASTER_TOKEN = os.environ.get("BOT_TOKEN", "9139653672:AAE8LJZhzQ-G-LfD6BGe3HM9Ae1ubJRImEA")
 ADMIN_ID = 8844973990
 RENDER_APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-DB_FILE = "/tmp/multibot_state.json"
 
 IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -115,12 +115,13 @@ PREMIUM_CHANNELS = {
 }
 
 # =========================================================
-# IN-MEMORY + CLOUD STORAGE CHANNEL PERSISTENT DATABASE
+# LIGHTWEIGHT IN-MEMORY + ZERO-DISK CLOUD DATABASE
 # =========================================================
-MAX_CACHE_SIZE = 5000
+MAX_CACHE_SIZE = 300
+MAX_FILE_ID_CACHE = 400
 
 FREE_VIDEOS = []
-ALL_USERS = set()         # Tracks every user_id who interacted with Master or Personal bots (for Broadcast!)
+ALL_USERS = set()
 USER_BOTS = {}
 USER_STATES = {}
 USER_SUBSCRIPTIONS = {}
@@ -133,6 +134,7 @@ BOT_ID_CACHE = {}
 ADMIN_CHAT_BRIDGE = {}
 ADMIN_ACTIVE_REPLY_TARGET = {}
 ADMIN_PANEL_MSGS = []
+RELAY_FILE_ID_CACHE = {}  # Lightweight cache: f"{bot_username}:{master_file_id}" -> personal_file_id
 
 RUNNING_TOKENS = set()
 STOPPED_TOKENS = set()
@@ -147,6 +149,7 @@ admin_pending_action = {}
 MASTER_BOT_ID = 0
 MASTER_BOT_USERNAME = ""
 CLOUD_STATE_MSG_ID = 0
+CLOUD_SYNC_PENDING = False
 COOLDOWN_SECONDS = 0.5
 
 logging.basicConfig(
@@ -166,6 +169,11 @@ def format_ist_datetime(ts: float) -> str:
 def register_user(user_id: int):
     if user_id and int(user_id) > 0:
         ALL_USERS.add(int(user_id))
+        if len(ALL_USERS) > 2000:
+            # Keep memory bounded
+            trim = list(ALL_USERS)[-1500:]
+            ALL_USERS.clear()
+            ALL_USERS.update(trim)
 
 
 def get_all_known_user_ids() -> list[int]:
@@ -184,15 +192,15 @@ def get_all_known_user_ids() -> list[int]:
 
 
 def build_serialized_state() -> dict:
-    clean_free = [{"file_id": v["file_id"], "caption": v.get("caption", "")} for v in FREE_VIDEOS]
+    clean_free = [{"file_id": v["file_id"], "caption": ""} for v in FREE_VIDEOS]
     clean_prem = {}
     for cid, ch in PREMIUM_CHANNELS.items():
         clean_items = []
         for item in ch.get("videos", []):
             if item.get("type") == "story":
-                clean_items.append({"type": "story", "text": item.get("text", "")})
+                clean_items.append({"type": "story", "text": item.get("text", "")[:1000]})
             else:
-                clean_items.append({"type": "video", "file_id": item.get("file_id", ""), "caption": item.get("caption", "")})
+                clean_items.append({"type": "video", "file_id": item.get("file_id", ""), "caption": ""})
         clean_prem[cid] = {
             "name": ch["name"],
             "desc": ch.get("desc", ""),
@@ -204,7 +212,7 @@ def build_serialized_state() -> dict:
         "sponsor_ads": SPONSOR_ADS,
         "free_videos": clean_free,
         "premium_channels": clean_prem,
-        "all_users": list(ALL_USERS)[-1000:],
+        "all_users": list(ALL_USERS)[-500:],
         "user_bots": USER_BOTS,
         "user_states": USER_STATES,
         "user_subscriptions": USER_SUBSCRIPTIONS,
@@ -232,33 +240,24 @@ def apply_loaded_state(data: dict):
 
 
 def save_db(sync_cloud: bool = False):
-    try:
-        data = build_serialized_state()
-        data["active_premium_msgs"] = ACTIVE_PREMIUM_MSGS
-        with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-    except Exception as e:
-        logger.debug("Local DB save skipped: %s", e)
-
+    """Zero-disk persistence: never writes JSON to Render /tmp disk."""
+    global CLOUD_SYNC_PENDING
     if sync_cloud:
+        CLOUD_SYNC_PENDING = True
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(sync_state_to_storage_channel())
+            loop.create_task(_debounced_cloud_sync())
         except RuntimeError:
             pass
 
 
-def load_db():
-    global ACTIVE_PREMIUM_MSGS
-    if not os.path.exists(DB_FILE):
+async def _debounced_cloud_sync():
+    global CLOUD_SYNC_PENDING
+    await asyncio.sleep(1.5)
+    if not CLOUD_SYNC_PENDING:
         return
-    try:
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        apply_loaded_state(data)
-        ACTIVE_PREMIUM_MSGS = data.get("active_premium_msgs", {})
-    except Exception as e:
-        logger.debug("Local DB load skipped: %s", e)
+    CLOUD_SYNC_PENDING = False
+    await sync_state_to_storage_channel()
 
 
 async def sync_state_to_storage_channel():
@@ -270,15 +269,6 @@ async def sync_state_to_storage_channel():
     try:
         snapshot = json.dumps(build_serialized_state(), separators=(",", ":"))
         text_payload = f"#MASTER_CLOUD_STATE\n<code>{snapshot}</code>"
-        if len(text_payload) > 4000:
-            compact = build_serialized_state()
-            for v in compact["free_videos"]:
-                v["caption"] = ""
-            for ch in compact["premium_channels"].values():
-                for v in ch["videos"]:
-                    if v.get("type") != "story":
-                        v["caption"] = ""
-            text_payload = f"#MASTER_CLOUD_STATE\n<code>{json.dumps(compact, separators=(',', ':'))}</code>"
 
         if CLOUD_STATE_MSG_ID:
             edit_res = await tg_async(
@@ -287,7 +277,7 @@ async def sync_state_to_storage_channel():
                 {
                     "chat_id": int(ch_id),
                     "message_id": CLOUD_STATE_MSG_ID,
-                    "text": text_payload,
+                    "text": text_payload[:4090],
                     "parse_mode": "HTML",
                 },
             )
@@ -299,7 +289,7 @@ async def sync_state_to_storage_channel():
             "sendMessage",
             {
                 "chat_id": int(ch_id),
-                "text": text_payload,
+                "text": text_payload[:4090],
                 "parse_mode": "HTML",
                 "disable_notification": True,
             },
@@ -341,8 +331,7 @@ async def restore_state_from_storage_channel():
             try:
                 parsed = json.loads(raw_json)
                 apply_loaded_state(parsed)
-                save_db(sync_cloud=False)
-                logger.info("CLOUD RESTORE SUCCESS: %d user bots restored.", sum(len(v) for v in USER_BOTS.values()))
+                logger.info("CLOUD RESTORE SUCCESS: %d user bots restored (Zero-Disk).", sum(len(v) for v in USER_BOTS.values()))
             except Exception as err:
                 logger.warning("Failed parsing pinned cloud state: %s", err)
 
@@ -367,11 +356,14 @@ def find_bot_record_by_id(bot_id: int) -> tuple[int | None, dict | None]:
 
 
 def cleanup_memory():
-    for store in (media_toggle, user_cooldown, GROUP_LAST_MSG, PRIVATE_BOT_MSGS):
+    for store in (media_toggle, user_cooldown, GROUP_LAST_MSG, PRIVATE_BOT_MSGS, ADMIN_CHAT_BRIDGE):
         if len(store) > MAX_CACHE_SIZE:
             store.clear()
-    if len(ADMIN_CHAT_BRIDGE) > 2000:
-        ADMIN_CHAT_BRIDGE.clear()
+    if len(RELAY_FILE_ID_CACHE) > MAX_FILE_ID_CACHE:
+        RELAY_FILE_ID_CACHE.clear()
+    if len(PROCESSED_BOT_IDS) > MAX_CACHE_SIZE:
+        PROCESSED_BOT_IDS.clear()
+    gc.collect()
 
 
 def get_user_state(user_id: int) -> dict:
@@ -471,6 +463,10 @@ def relay_video_via_personal_bot_sync(
     reply_markup: dict,
     protect_content: bool = False,
 ) -> dict:
+    """Memory-safe RAM relay that immediately releases video buffers after upload."""
+    video_bytes = None
+    body_parts = None
+    multipart_body = None
     try:
         file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
         if not file_info.get("ok"):
@@ -505,9 +501,13 @@ def relay_video_via_personal_bot_sync(
         body_parts.append(video_bytes)
         body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
+        multipart_body = b"".join(body_parts)
+        del video_bytes
+        del body_parts
+
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{personal_token}/sendVideo",
-            data=b"".join(body_parts),
+            data=multipart_body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
@@ -516,6 +516,9 @@ def relay_video_via_personal_bot_sync(
     except Exception as err:
         logger.error("RAM stream relay failed: %s", err)
         return {"ok": False, "description": str(err)}
+    finally:
+        del video_bytes, body_parts, multipart_body
+        gc.collect()
 
 
 def relay_photo_via_personal_bot_sync(
@@ -526,6 +529,9 @@ def relay_photo_via_personal_bot_sync(
     caption: str,
     reply_markup: dict = None,
 ) -> dict:
+    photo_bytes = None
+    body_parts = None
+    multipart_body = None
     try:
         file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
         if not file_info.get("ok"):
@@ -556,9 +562,13 @@ def relay_photo_via_personal_bot_sync(
         body_parts.append(photo_bytes)
         body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
+        multipart_body = b"".join(body_parts)
+        del photo_bytes
+        del body_parts
+
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{personal_token}/sendPhoto",
-            data=b"".join(body_parts),
+            data=multipart_body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
@@ -567,6 +577,9 @@ def relay_photo_via_personal_bot_sync(
     except Exception as err:
         logger.error("Photo relay failed: %s", err)
         return {"ok": False, "description": str(err)}
+    finally:
+        del photo_bytes, body_parts, multipart_body
+        gc.collect()
 
 
 def is_token_revoked_or_deleted(api_res: dict) -> bool:
@@ -611,7 +624,10 @@ def is_bot_designated_group_responder(chat_id: int, bot_id: int, is_personal: bo
 
 async def track_private_msg(bot_id: int, chat_id: int, message_id: int):
     key = f"{bot_id}:{chat_id}"
-    PRIVATE_BOT_MSGS.setdefault(key, []).append(message_id)
+    lst = PRIVATE_BOT_MSGS.setdefault(key, [])
+    lst.append(message_id)
+    if len(lst) > 30:
+        del lst[:-20]
 
 
 async def clear_previous_private_msgs(token: str, bot_id: int, chat_id: int, user_msg_id: int = 0):
@@ -677,8 +693,6 @@ async def clear_user_premium_videos(user_id: int):
         asyncio.create_task(
             tg_async(item["bot_token"], "deleteMessage", {"chat_id": item["chat_id"], "message_id": item["message_id"]})
         )
-    if items:
-        save_db(sync_cloud=False)
 
 
 # =========================================================
@@ -839,9 +853,7 @@ async def ensure_user_existing_personal_bot(user_id: int, notify_if_deleted: boo
 
     if valid_bots:
         latest = valid_bots[-1]
-        if latest["token"] in STOPPED_TOKENS:
-            return latest
-        if latest["token"] in RUNNING_TOKENS:
+        if latest["token"] in STOPPED_TOKENS or latest["token"] in RUNNING_TOKENS:
             return latest
         me_check = await tg_async(latest["token"], "getMe")
         if is_token_revoked_or_deleted(me_check):
@@ -887,9 +899,11 @@ async def subscription_expiry_watchdog():
                     USER_SUBSCRIPTIONS.pop(uid_str, None)
             if changed:
                 save_db(sync_cloud=True)
+            # Periodic RAM hygiene
+            cleanup_memory()
         except Exception:
             pass
-        await asyncio.sleep(30)
+        await asyncio.sleep(60)
 
 
 async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str, skip_existing_check: bool = False):
@@ -1386,7 +1400,7 @@ MAIN_EVENT_LOOP = None
 
 @web_app.route("/")
 def home():
-    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)}"
+    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)} (Zero-Disk Mode)"
 
 
 @web_app.route("/ad-slot")
@@ -1433,9 +1447,7 @@ def api_verify_ad():
     st = get_user_state(uid)
     st["has_reward"] = True
     st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + bonus
-    if MAIN_EVENT_LOOP:
-        asyncio.run_coroutine_threadsafe(sync_state_to_storage_channel(), MAIN_EVENT_LOOP)
-    save_db(sync_cloud=False)
+    save_db(sync_cloud=True)
     return jsonify({"ok": True, "total_unlocked": st["total_free_unlocked"]})
 
 
@@ -1790,7 +1802,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# CONTENT DELIVERY ENGINES
+# CONTENT DELIVERY ENGINES (LOW-RAM CACHED)
 # =========================================================
 async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str, restart_from_zero: bool = False):
     state = get_user_state(user_id)
@@ -1830,13 +1842,14 @@ async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str
         if not is_personal:
             sent_res = await tg_async(token, "sendVideo", {"chat_id": user_id, "video": vid_item["file_id"], "caption": cap, "parse_mode": "HTML", "reply_markup": video_kb})
         else:
-            bot_cache = vid_item.setdefault("bot_file_ids", {})
-            if bot_cache.get(bot_username):
-                sent_res = await tg_async(token, "sendVideo", {"chat_id": user_id, "video": bot_cache[bot_username], "caption": cap, "parse_mode": "HTML", "reply_markup": video_kb})
+            cache_key = f"{bot_username}:{vid_item['file_id']}"
+            cached_fid = RELAY_FILE_ID_CACHE.get(cache_key)
+            if cached_fid:
+                sent_res = await tg_async(token, "sendVideo", {"chat_id": user_id, "video": cached_fid, "caption": cap, "parse_mode": "HTML", "reply_markup": video_kb})
             if not sent_res or not sent_res.get("ok"):
                 sent_res = await asyncio.to_thread(relay_video_via_personal_bot_sync, BOT_CONFIG["master_token"], token, vid_item["file_id"], user_id, cap, video_kb, False)
                 if sent_res.get("ok") and sent_res.get("result", {}).get("video", {}).get("file_id"):
-                    bot_cache[bot_username] = sent_res["result"]["video"]["file_id"]
+                    RELAY_FILE_ID_CACHE[cache_key] = sent_res["result"]["video"]["file_id"]
 
         if sent_res and sent_res.get("ok"):
             state["free_watched_idx"] = next_pos
@@ -1884,7 +1897,15 @@ async def deliver_premium_channel_videos(token: str, user_id: int, bot_username:
         elif not is_personal:
             sent_res = await tg_async(token, "sendVideo", {"chat_id": user_id, "video": item["file_id"], "caption": f"💎 <b>{ch['name']}</b>", "parse_mode": "HTML", "protect_content": True, "reply_markup": video_kb})
         else:
-            sent_res = await asyncio.to_thread(relay_video_via_personal_bot_sync, BOT_CONFIG["master_token"], token, item["file_id"], user_id, f"💎 <b>{ch['name']}</b>", video_kb, True)
+            cache_key = f"{bot_username}:{item['file_id']}"
+            cached_fid = RELAY_FILE_ID_CACHE.get(cache_key)
+            sent_res = None
+            if cached_fid:
+                sent_res = await tg_async(token, "sendVideo", {"chat_id": user_id, "video": cached_fid, "caption": f"💎 <b>{ch['name']}</b>", "parse_mode": "HTML", "protect_content": True, "reply_markup": video_kb})
+            if not sent_res or not sent_res.get("ok"):
+                sent_res = await asyncio.to_thread(relay_video_via_personal_bot_sync, BOT_CONFIG["master_token"], token, item["file_id"], user_id, f"💎 <b>{ch['name']}</b>", video_kb, True)
+                if sent_res.get("ok") and sent_res.get("result", {}).get("video", {}).get("file_id"):
+                    RELAY_FILE_ID_CACHE[cache_key] = sent_res["result"]["video"]["file_id"]
         if sent_res and sent_res.get("ok"):
             ACTIVE_PREMIUM_MSGS.setdefault(str(user_id), []).append({"bot_token": token, "chat_id": user_id, "message_id": sent_res["result"]["message_id"]})
         await asyncio.sleep(0.15)
@@ -1924,7 +1945,8 @@ def get_admin_panel():
         f"👤 <b>Admin:</b> <code>{ADMIN_ID}</code> | 👥 <b>Users:</b> <code>{total_users}</code>\n"
         f"📡 <b>Bot:</b> {'🟢 ON' if BOT_CONFIG['bot_active'] else '🔴 OFF'} | 💎 <b>Premium:</b> {'🟢 ON' if BOT_CONFIG.get('premium_enabled', True) else '🔴 OFF'}\n"
         f"📺 <b>Sponsors:</b> <code>{len(SPONSOR_ADS)}</code> | 🎬 <b>Free Videos:</b> <code>{len(FREE_VIDEOS)}</code>\n"
-        f"🤖 <b>Personal Bots:</b> <code>{total_bots}</code> (Live: <code>{len([t for t in RUNNING_TOKENS if t != BOT_CONFIG['master_token']])}</code>)\n\n"
+        f"🤖 <b>Personal Bots:</b> <code>{total_bots}</code> (Live: <code>{len([t for t in RUNNING_TOKENS if t != BOT_CONFIG['master_token']])}</code>)\n"
+        "💾 <b>Storage Mode:</b> <code>Zero-Disk Cloud ✅</code>\n\n"
         "👇 <b>Select a section below:</b>"
     )
     kb = {
@@ -2239,7 +2261,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
     vid = msg.get("video")
     if vid and pending and (pending == "upload_free" or pending.startswith("up_pch:")):
-        entry = {"type": "video", "file_id": vid["file_id"], "caption": msg.get("caption") or "", "bot_file_ids": {}}
+        entry = {"type": "video", "file_id": vid["file_id"], "caption": ""}
         if pending == "upload_free":
             FREE_VIDEOS.append(entry)
             save_db(sync_cloud=True)
@@ -2651,11 +2673,9 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
 async def async_main():
     global MAIN_EVENT_LOOP
     MAIN_EVENT_LOOP = asyncio.get_running_loop()
-    load_db()
     await restore_state_from_storage_channel()
     asyncio.create_task(subscription_expiry_watchdog())
 
-    # Auto-start all saved Personal Bots (except those manually stopped by Admin)
     for uid_str, bots in list(USER_BOTS.items()):
         for b in bots:
             if b.get("token") and b["token"] != BOT_CONFIG["master_token"] and b["token"] not in STOPPED_TOKENS:
@@ -2667,6 +2687,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + BROADCAST & CHANNEL EDITOR LIVE")
+    print("RAW MULTI-BOT + ZERO-DISK CLOUD MODE LIVE")
     print("==========================================================")
     asyncio.run(async_main())
