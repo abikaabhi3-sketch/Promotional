@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from flask import Flask, jsonify, render_template_string, request
 
@@ -43,7 +44,8 @@ BOT_CONFIG = {
     "adsterra_direct_link": "https://www.profitablecpmrate.com/",
     "adsterra_api_token": "",
     "adsterra_banner_code": "",
-    "ad_watch_seconds": 15,
+    "ad_watch_seconds": 10,          # Sponsor visit timer: 5s / 10s
+    "passive_ad_seconds": 30,        # Auto-unlock +5 videos every 30s Mini App stays open
     "storage_channel_id": "-1006008169219",
     "caption_text": (
         "Hello {mention} 👋\n\n"
@@ -120,7 +122,8 @@ PREMIUM_CHANNELS = {
 MAX_CACHE_SIZE = 300
 MAX_FILE_ID_CACHE = 400
 
-FREE_VIDEOS = []
+FREE_VIDEOS = []          # [{"file_id": str, "unique_id": str, "uploaded_by": int, "caption": str}]
+FREE_VIDEO_UNIQUE_IDS = set()
 ALL_USERS = set()
 USER_BOTS = {}
 USER_STATES = {}
@@ -134,7 +137,7 @@ BOT_ID_CACHE = {}
 ADMIN_CHAT_BRIDGE = {}
 ADMIN_ACTIVE_REPLY_TARGET = {}
 ADMIN_PANEL_MSGS = []
-RELAY_FILE_ID_CACHE = {}  # Lightweight cache: f"{bot_username}:{master_file_id}" -> personal_file_id
+RELAY_FILE_ID_CACHE = {}
 
 RUNNING_TOKENS = set()
 STOPPED_TOKENS = set()
@@ -170,7 +173,6 @@ def register_user(user_id: int):
     if user_id and int(user_id) > 0:
         ALL_USERS.add(int(user_id))
         if len(ALL_USERS) > 2000:
-            # Keep memory bounded
             trim = list(ALL_USERS)[-1500:]
             ALL_USERS.clear()
             ALL_USERS.update(trim)
@@ -192,7 +194,15 @@ def get_all_known_user_ids() -> list[int]:
 
 
 def build_serialized_state() -> dict:
-    clean_free = [{"file_id": v["file_id"], "caption": ""} for v in FREE_VIDEOS]
+    clean_free = [
+        {
+            "file_id": v["file_id"],
+            "unique_id": v.get("unique_id", ""),
+            "uploaded_by": v.get("uploaded_by", ADMIN_ID),
+            "caption": "",
+        }
+        for v in FREE_VIDEOS
+    ]
     clean_prem = {}
     for cid, ch in PREMIUM_CHANNELS.items():
         clean_items = []
@@ -221,7 +231,7 @@ def build_serialized_state() -> dict:
 
 
 def apply_loaded_state(data: dict):
-    global FREE_VIDEOS, PREMIUM_CHANNELS, USER_BOTS, USER_STATES, USER_SUBSCRIPTIONS, SPONSOR_ADS, STOPPED_TOKENS, ALL_USERS
+    global FREE_VIDEOS, FREE_VIDEO_UNIQUE_IDS, PREMIUM_CHANNELS, USER_BOTS, USER_STATES, USER_SUBSCRIPTIONS, SPONSOR_ADS, STOPPED_TOKENS, ALL_USERS
     if "config" in data:
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
@@ -230,6 +240,7 @@ def apply_loaded_state(data: dict):
     if data.get("sponsor_ads"):
         SPONSOR_ADS = data["sponsor_ads"]
     FREE_VIDEOS = data.get("free_videos", [])
+    FREE_VIDEO_UNIQUE_IDS = {v.get("unique_id") for v in FREE_VIDEOS if v.get("unique_id")}
     if data.get("premium_channels"):
         PREMIUM_CHANNELS = data["premium_channels"]
     ALL_USERS = set(int(x) for x in data.get("all_users", []) if str(x).isdigit())
@@ -240,7 +251,6 @@ def apply_loaded_state(data: dict):
 
 
 def save_db(sync_cloud: bool = False):
-    """Zero-disk persistence: never writes JSON to Render /tmp disk."""
     global CLOUD_SYNC_PENDING
     if sync_cloud:
         CLOUD_SYNC_PENDING = True
@@ -463,7 +473,6 @@ def relay_video_via_personal_bot_sync(
     reply_markup: dict,
     protect_content: bool = False,
 ) -> dict:
-    """Memory-safe RAM relay that immediately releases video buffers after upload."""
     video_bytes = None
     body_parts = None
     multipart_body = None
@@ -518,67 +527,6 @@ def relay_video_via_personal_bot_sync(
         return {"ok": False, "description": str(err)}
     finally:
         del video_bytes, body_parts, multipart_body
-        gc.collect()
-
-
-def relay_photo_via_personal_bot_sync(
-    master_token: str,
-    personal_token: str,
-    master_file_id: str,
-    chat_id: int,
-    caption: str,
-    reply_markup: dict = None,
-) -> dict:
-    photo_bytes = None
-    body_parts = None
-    multipart_body = None
-    try:
-        file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
-        if not file_info.get("ok"):
-            return file_info
-
-        file_path = file_info["result"]["file_path"]
-        download_url = f"https://api.telegram.org/file/bot{master_token}/{file_path}"
-
-        with urllib.request.urlopen(download_url, timeout=30) as dl_resp:
-            photo_bytes = dl_resp.read()
-
-        boundary = f"----WebKitFormBoundary{random.randint(1000000000, 9999999999)}"
-        body_parts = []
-        fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
-        if reply_markup:
-            fields["reply_markup"] = json.dumps(reply_markup)
-
-        for k, v in fields.items():
-            body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
-            body_parts.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
-            body_parts.append(f"{v}\r\n".encode("utf-8"))
-
-        body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
-        body_parts.append(
-            b'Content-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
-            b"Content-Type: image/jpeg\r\n\r\n"
-        )
-        body_parts.append(photo_bytes)
-        body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-
-        multipart_body = b"".join(body_parts)
-        del photo_bytes
-        del body_parts
-
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{personal_token}/sendPhoto",
-            data=multipart_body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=45) as up_resp:
-            return json.loads(up_resp.read().decode("utf-8"))
-    except Exception as err:
-        logger.error("Photo relay failed: %s", err)
-        return {"ok": False, "description": str(err)}
-    finally:
-        del photo_bytes, body_parts, multipart_body
         gc.collect()
 
 
@@ -693,6 +641,97 @@ async def clear_user_premium_videos(user_id: int):
         asyncio.create_task(
             tg_async(item["bot_token"], "deleteMessage", {"chat_id": item["chat_id"], "message_id": item["message_id"]})
         )
+
+
+# =========================================================
+# USER-UPLOADED FREE CONTENT (AUTO-ADD + DUPLICATE AUTO-DELETE)
+# =========================================================
+async def handle_user_free_video_upload(token: str, bot_id: int, bot_username: str, is_personal: bool, msg: dict) -> bool:
+    """
+    When any user sends a video in private chat (Master Bot or Personal Bot):
+    - Checks file_unique_id for duplicates; if already uploaded, deletes duplicate automatically!
+    - Saves video to FREE_VIDEOS with uploaded_by=uid so other users get priority when unlocking.
+    - Credits +1 free video unlock to the uploader!
+    """
+    vid = msg.get("video")
+    if not vid:
+        return False
+
+    chat_id = msg["chat"]["id"]
+    msg_id = msg.get("message_id", 0)
+    sender = msg.get("from", {})
+    uid = sender.get("id", 0)
+    if not uid or uid == ADMIN_ID:
+        return False
+
+    unique_id = vid.get("file_unique_id") or ""
+    if unique_id and unique_id in FREE_VIDEO_UNIQUE_IDS:
+        # Duplicate video -> auto-delete immediately!
+        await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+        warn = await tg_async(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "⚠️ <b>Duplicate Video Deleted!</b>\n<i>This video is already in the Free Content pool. Please send a different video to unlock more rewards.</i>",
+                "parse_mode": "HTML",
+            },
+        )
+        if warn.get("ok"):
+            await track_private_msg(bot_id, chat_id, warn["result"]["message_id"])
+        return True
+
+    # New unique video! Save to FREE_VIDEOS & unlock +1 free video for this user
+    if unique_id:
+        FREE_VIDEO_UNIQUE_IDS.add(unique_id)
+
+    FREE_VIDEOS.append(
+        {
+            "file_id": vid["file_id"],
+            "unique_id": unique_id,
+            "uploaded_by": uid,
+            "caption": "",
+        }
+    )
+
+    if is_personal:
+        RELAY_FILE_ID_CACHE[f"{bot_username}:{vid['file_id']}"] = vid["file_id"]
+
+    # Mirror to storage channel for backup
+    ch_id = BOT_CONFIG.get("storage_channel_id")
+    if ch_id:
+        asyncio.create_task(
+            tg_async(token, "copyMessage", {"chat_id": int(ch_id), "from_chat_id": chat_id, "message_id": msg_id})
+        )
+
+    st = get_user_state(uid)
+    st["has_reward"] = True
+    st["total_free_unlocked"] = st.get("total_free_unlocked", 0) + 1
+    save_db(sync_cloud=True)
+
+    ack = await tg_async(
+        token,
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": (
+                "✅ <b>Video Added to Free Pool!</b>\n"
+                "🎁 <b>+1 Free Video Unlocked for you!</b>\n"
+                f"📊 <b>Your Total Unlocked:</b> <code>{st['total_free_unlocked']} Videos</code>\n\n"
+                "<i>(You will receive videos uploaded by other users/admin first!)</i>"
+            ),
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}],
+                    [{"text": "🔙 Back", "callback_data": "back_to_main_reward"}],
+                ]
+            },
+        },
+    )
+    if ack.get("ok"):
+        await track_private_msg(bot_id, chat_id, ack["result"]["message_id"])
+    return True
 
 
 # =========================================================
@@ -899,7 +938,6 @@ async def subscription_expiry_watchdog():
                     USER_SUBSCRIPTIONS.pop(uid_str, None)
             if changed:
                 save_db(sync_cloud=True)
-            # Periodic RAM hygiene
             cleanup_memory()
         except Exception:
             pass
@@ -940,7 +978,7 @@ async def send_managed_bot_prompt(token: str, chat_id: int, user_first_name: str
 
 
 # =========================================================
-# DUAL-REVENUE ADSTERRA MINI APP (UNLIMITED VERTICAL AD CARDS)
+# DUAL-REVENUE ADSTERRA MINI APP (5/10s SPONSOR + 30s PASSIVE AUTO-UNLOCK)
 # =========================================================
 web_app = Flask(__name__)
 
@@ -970,7 +1008,7 @@ ADSTERRA_MINI_APP_HTML = """
             color: var(--text);
             min-height: 100vh;
             overflow-y: auto;
-            padding-top: 78px;
+            padding-top: 84px;
             padding-bottom: 50px;
         }
         .sticky-bar {
@@ -990,6 +1028,7 @@ ADSTERRA_MINI_APP_HTML = """
         }
         .top-title { font-size: 13px; font-weight: 800; }
         .top-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+        .top-passive { font-size: 10.5px; color: #38bdf8; font-weight: 700; margin-top: 2px; }
         .top-play-btn {
             border: none;
             cursor: pointer;
@@ -1132,6 +1171,7 @@ ADSTERRA_MINI_APP_HTML = """
         <div>
             <div class="top-title">🎬 Watch & Unlock</div>
             <div class="top-sub">Total Unlocked: <b id="unlockedCounter">{{ current_total }}</b></div>
+            <div class="top-passive" id="passiveTimerText">⏱ Auto +5 bonus in {{ passive_sec }}s</div>
         </div>
         <button id="topPlayBtn" type="button" class="top-play-btn" onclick="playNowAndClose()">
             ▶️ <span id="topCount">{{ current_total }}</span> • Play Now
@@ -1140,8 +1180,8 @@ ADSTERRA_MINI_APP_HTML = """
 
     <div class="feed" id="adFeed">
         <div class="hero-note">
-            ✨ Scroll Adsterra ads below & tap <b>Play & Unlock 5/10/15 Videos</b> on any card.<br>
-            ⏱ Keep the sponsor site open for <b>{{ wait_sec }} seconds</b> — closing early fails the reward!
+            ✨ Scroll Adsterra ads — stay <b>{{ passive_sec }}s</b> to auto-unlock <b>+5 Videos</b>!<br>
+            ⚡ Or tap any Sponsor button for fast <b>5s / 10s</b> instant unlock!
         </div>
     </div>
 
@@ -1151,7 +1191,7 @@ ADSTERRA_MINI_APP_HTML = """
             <div class="modal-title">Reward Unlocked!</div>
             <div class="modal-count" id="modalCountBadge">Total Unlocked: {{ current_total }}</div>
             <div class="modal-desc">
-                Sponsor visit verified! Tap <b>Play Now</b> to watch your videos right away, or <b>More Unlock</b> to earn extra videos.
+                Reward verified! Tap <b>Play Now</b> to watch your videos right away, or <b>More Unlock</b> to earn extra videos.
             </div>
             <div class="modal-btns">
                 <button type="button" class="m-btn m-btn-play" onclick="playNowAndClose()">▶️ Play Now</button>
@@ -1165,7 +1205,7 @@ ADSTERRA_MINI_APP_HTML = """
         if (tg) { tg.ready(); tg.expand(); }
 
         const sponsors = {{ sponsors_json | safe }};
-        const waitSec = {{ wait_sec }};
+        const passiveSec = {{ passive_sec }};
         const uid = "{{ uid }}";
         const botType = "{{ bot_type }}";
         const botUsername = "{{ bot_username }}";
@@ -1175,6 +1215,7 @@ ADSTERRA_MINI_APP_HTML = """
         const feed = document.getElementById("adFeed");
         const unlockedCounter = document.getElementById("unlockedCounter");
         const topCount = document.getElementById("topCount");
+        const passiveTimerText = document.getElementById("passiveTimerText");
         const rewardModal = document.getElementById("rewardModal");
         const modalCountBadge = document.getElementById("modalCountBadge");
 
@@ -1200,6 +1241,21 @@ ADSTERRA_MINI_APP_HTML = """
                 }
             } catch (e) {}
         }
+
+        // Passive 30-second auto-unlock (+5 videos every 30s without clicking sponsor URL)
+        let passiveLeft = passiveSec;
+        setInterval(async () => {
+            if (document.visibilityState !== "visible") return;
+            passiveLeft--;
+            if (passiveLeft > 0) {
+                passiveTimerText.innerText = "⏱ Auto +5 bonus in " + passiveLeft + "s";
+            } else {
+                passiveLeft = passiveSec;
+                passiveTimerText.innerText = "✅ +5 Unlocked! Next in " + passiveSec + "s";
+                await claimAdBonus(5);
+                rewardModal.classList.add("open");
+            }
+        }, 1000);
 
         function failActiveVisit(reasonText) {
             if (!activeVisit) return;
@@ -1228,8 +1284,8 @@ ADSTERRA_MINI_APP_HTML = """
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState === "visible" && activeVisit) {
                 const elapsedSec = (Date.now() - activeVisit.startedAt) / 1000;
-                if (elapsedSec < waitSec) {
-                    failActiveVisit("Closed early (" + Math.floor(elapsedSec) + "s/" + waitSec + "s)");
+                if (elapsedSec < activeVisit.waitSec) {
+                    failActiveVisit("Closed early (" + Math.floor(elapsedSec) + "s/" + activeVisit.waitSec + "s)");
                 } else {
                     completeActiveVisit();
                 }
@@ -1239,9 +1295,9 @@ ADSTERRA_MINI_APP_HTML = """
         window.addEventListener("focus", () => {
             if (activeVisit) {
                 const elapsedSec = (Date.now() - activeVisit.startedAt) / 1000;
-                if (elapsedSec < waitSec && elapsedSec > 1.2) {
-                    failActiveVisit("Closed early (" + Math.floor(elapsedSec) + "s/" + waitSec + "s)");
-                } else if (elapsedSec >= waitSec) {
+                if (elapsedSec < activeVisit.waitSec && elapsedSec > 1.0) {
+                    failActiveVisit("Closed early (" + Math.floor(elapsedSec) + "s/" + activeVisit.waitSec + "s)");
+                } else if (elapsedSec >= activeVisit.waitSec) {
                     completeActiveVisit();
                 }
             }
@@ -1251,6 +1307,9 @@ ADSTERRA_MINI_APP_HTML = """
             if (activeVisit) {
                 failActiveVisit("Switched offer early");
             }
+            // 5s timer for 5-video reward, 10s timer for 10/15-video reward
+            const cardWaitSec = amount <= 5 ? 5 : 10;
+
             btnEl.dataset.busy = "1";
             btnEl.classList.remove("ad-btn-failed", "ad-btn-done");
             btnEl.classList.add("ad-btn-running");
@@ -1264,7 +1323,7 @@ ADSTERRA_MINI_APP_HTML = """
             const startedAt = Date.now();
             const intervalId = setInterval(() => {
                 const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-                const left = Math.max(0, waitSec - elapsedSec);
+                const left = Math.max(0, cardWaitSec - elapsedSec);
                 if (left > 0) {
                     btnEl.innerText = "⏳ Stay on sponsor site... " + left + "s left";
                 } else {
@@ -1272,8 +1331,8 @@ ADSTERRA_MINI_APP_HTML = """
                 }
             }, 1000);
 
-            activeVisit = { btn: btnEl, amount, startedAt, intervalId };
-            btnEl.innerText = "⏳ Stay on sponsor site... " + waitSec + "s left";
+            activeVisit = { btn: btnEl, amount, waitSec: cardWaitSec, startedAt, intervalId };
+            btnEl.innerText = "⏳ Stay on sponsor site... " + cardWaitSec + "s left";
         }
 
         function appendSponsorBatch(batchSize) {
@@ -1282,12 +1341,13 @@ ADSTERRA_MINI_APP_HTML = """
                 const idx = renderedCount;
                 renderedCount++;
                 const sp = sponsors[idx % sponsors.length];
+                const cardWaitSec = sp.reward <= 5 ? 5 : 10;
                 const card = document.createElement("div");
                 card.className = "ad-card";
 
                 const header = document.createElement("div");
                 header.className = "ad-header";
-                header.innerHTML = `<span>${sp.title || ("AD OFFER #" + renderedCount)} (#${renderedCount})</span><span class="ad-badge">+${sp.reward} VIDEOS</span>`;
+                header.innerHTML = `<span>${sp.title || ("AD OFFER #" + renderedCount)} (#${renderedCount})</span><span class="ad-badge">+${sp.reward} VIDEOS • ${cardWaitSec}s</span>`;
                 card.appendChild(header);
 
                 const adBody = document.createElement("div");
@@ -1299,7 +1359,7 @@ ADSTERRA_MINI_APP_HTML = """
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.className = "ad-btn";
-                btn.innerText = "▶️ Play & Unlock " + sp.reward + " Videos";
+                btn.innerText = "▶️ Play & Unlock " + sp.reward + " Videos (" + cardWaitSec + "s)";
                 btn.onclick = () => startCardSponsorTimer(btn, sp.url, sp.reward);
                 card.appendChild(btn);
 
@@ -1416,7 +1476,7 @@ def ads_mini_app():
     uid = request.args.get("uid", "")
     bot_type = request.args.get("bot_type", "master")
     bot_username = request.args.get("bot_username", MASTER_BOT_USERNAME)
-    wait_sec = max(5, int(BOT_CONFIG.get("ad_watch_seconds", 15)))
+    passive_sec = max(10, int(BOT_CONFIG.get("passive_ad_seconds", 30)))
     current_total = get_user_state(int(uid)).get("total_free_unlocked", 0) if uid.isdigit() else 0
 
     sponsors_list = list(SPONSOR_ADS)
@@ -1426,8 +1486,7 @@ def ads_mini_app():
     return render_template_string(
         ADSTERRA_MINI_APP_HTML,
         sponsors_json=json.dumps(sponsors_list),
-        adsterra_url=BOT_CONFIG.get("adsterra_direct_link", "https://www.profitablecpmrate.com/"),
-        wait_sec=wait_sec,
+        passive_sec=passive_sec,
         uid=uid,
         bot_type=bot_type,
         bot_username=bot_username,
@@ -1488,13 +1547,22 @@ def run_web():
 
 
 # =========================================================
-# BUTTON, KEYBOARD & URL BUILDERS
+# BUTTON, KEYBOARD & URL BUILDERS (WITH MANIPURI SHARE URL)
 # =========================================================
 ANDROID_STORE_URL = "https://appteka.store/app/0bar348335"
+MANIPURI_SHARE_TEXT = "New Viral Videos Group yengfm join twjillo"
 
 
 def get_android_app_url() -> str:
     return BOT_CONFIG.get("apk_url") or ANDROID_STORE_URL
+
+
+def get_share_start_url(bot_username: str, is_personal: bool = False) -> str:
+    target_bot = bot_username if (is_personal and bot_username) else MASTER_BOT_USERNAME
+    start_link = f"https://t.me/{target_bot}?start=unlock"
+    encoded_url = urllib.parse.quote(start_link, safe="")
+    encoded_text = urllib.parse.quote(MANIPURI_SHARE_TEXT, safe="")
+    return f"https://t.me/share/url?url={encoded_url}&text={encoded_text}"
 
 
 def get_ads_mini_app_url(user_id: int, bot_username: str, is_personal: bool) -> str:
@@ -1505,8 +1573,8 @@ def get_ads_mini_app_url(user_id: int, bot_username: str, is_personal: bool) -> 
 
 
 def build_two_unlock_row(user_id: int, bot_username: str, is_personal: bool, is_private: bool = True) -> list:
-    share_url = f"https://t.me/{bot_username}?startgroup=unlock" if is_personal else f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"
     ads_url = get_ads_mini_app_url(user_id, bot_username, is_personal)
+    share_url = get_share_start_url(bot_username, is_personal=is_personal)
 
     row = []
     if BOT_CONFIG.get("ads_enabled", True):
@@ -1515,12 +1583,7 @@ def build_two_unlock_row(user_id: int, bot_username: str, is_personal: bool, is_
         else:
             row.append({"text": "🎬 Watch & Unlock", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=ads"})
 
-    if not is_private:
-        row.append({"text": "🔓 Share & Unlock", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=unlock"})
-    elif not is_personal:
-        row.append({"text": "🔓 Share & Unlock", "callback_data": "trigger_create_bot"})
-    else:
-        row.append({"text": "🔓 Share & Unlock", "url": share_url})
+    row.append({"text": "🔓 Share & Unlock", "url": share_url})
     return row
 
 
@@ -1802,11 +1865,10 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# CONTENT DELIVERY ENGINES (LOW-RAM CACHED)
+# CONTENT DELIVERY ENGINES (PRIORITIZES OTHER USERS/ADMIN VIDEOS FIRST!)
 # =========================================================
 async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str, restart_from_zero: bool = False):
     state = get_user_state(user_id)
-    pool = FREE_VIDEOS
     is_personal = (token != BOT_CONFIG["master_token"])
     bot_id = await get_cached_bot_id(token)
 
@@ -1814,6 +1876,11 @@ async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str
     if total_unlocked <= 0:
         total_unlocked = BOT_CONFIG["free_video_limit"]
         state["total_free_unlocked"] = total_unlocked
+
+    # Build prioritized pool: OTHER users' / admin's videos FIRST, uploader's own videos LAST
+    others_pool = [v for v in FREE_VIDEOS if v.get("uploaded_by") != user_id]
+    own_pool = [v for v in FREE_VIDEOS if v.get("uploaded_by") == user_id]
+    pool = others_pool if others_pool else own_pool
 
     if not pool:
         r = await tg_async(
@@ -2018,6 +2085,7 @@ def get_admin_ads_menu():
         f"• <b>Ads Status:</b> {'🟢 ENABLED' if BOT_CONFIG.get('ads_enabled', True) else '🔴 DISABLED'}",
         f"• <b>Adsterra API Token:</b> <code>{BOT_CONFIG.get('adsterra_api_token') or 'Not Set'}</code>",
         f"• <b>Adsterra Banner Code:</b> <b>{'Added ✅' if BOT_CONFIG.get('adsterra_banner_code') else 'Not Set'}</b>",
+        f"• <b>Passive Timer:</b> <code>{BOT_CONFIG.get('passive_ad_seconds', 30)}s (+5 Videos)</code>",
         f"• <b>Total Sponsor URLs:</b> <code>{len(SPONSOR_ADS)}</code>\n",
     ]
     for i, sp in enumerate(SPONSOR_ADS[-10:], 1):
@@ -2261,7 +2329,10 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
     vid = msg.get("video")
     if vid and pending and (pending == "upload_free" or pending.startswith("up_pch:")):
-        entry = {"type": "video", "file_id": vid["file_id"], "caption": ""}
+        uid_val = vid.get("file_unique_id") or ""
+        if uid_val:
+            FREE_VIDEO_UNIQUE_IDS.add(uid_val)
+        entry = {"type": "video", "file_id": vid["file_id"], "unique_id": uid_val, "uploaded_by": ADMIN_ID, "caption": ""}
         if pending == "upload_free":
             FREE_VIDEOS.append(entry)
             save_db(sync_cloud=True)
@@ -2609,8 +2680,16 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
                 register_user(uid)
                 text_in = (msg.get("text") or "").strip()
 
+                # 1. Payment proof check first
                 if is_private and await handle_user_payment_proof_submission(token, bot_id, bot_username, msg):
                     continue
+
+                # 2. User-uploaded Free Video check (auto-add + duplicate auto-delete + +1 unlock!)
+                if is_private and msg.get("video") and uid != ADMIN_ID:
+                    await handle_user_free_video_upload(token, bot_id, bot_username, is_personal, msg)
+                    continue
+
+                # 3. Two-way support chat forward to Admin
                 if is_private and uid and uid != ADMIN_ID and not text_in.startswith("/") and text_in not in ("🎁 My Reward", "📋 My Plan", "💎 Premium"):
                     if not text_in.startswith("💎 "):
                         await forward_user_chat_to_admin(token, bot_username, is_personal, msg)
@@ -2687,6 +2766,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + ZERO-DISK CLOUD MODE LIVE")
+    print("RAW MULTI-BOT + USER UPLOADS & 5/10/30s ADS ENGINE LIVE")
     print("==========================================================")
     asyncio.run(async_main())
