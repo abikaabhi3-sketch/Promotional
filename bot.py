@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import gc
+import io
 import json
 import logging
 import os
@@ -117,10 +118,10 @@ PREMIUM_CHANNELS = {
 }
 
 # =========================================================
-# LIGHTWEIGHT IN-MEMORY + ZERO-DISK UNLIMITED CLOUD DATABASE
+# LIGHTWEIGHT IN-MEMORY + ZERO-DISK CLOUD DOCUMENT DATABASE
 # =========================================================
 MAX_CACHE_SIZE = 300
-MAX_FILE_ID_CACHE = 400
+MAX_FILE_ID_CACHE = 800
 
 FREE_VIDEOS = []
 ALL_USERS = set()
@@ -152,7 +153,7 @@ MASTER_BOT_ID = 0
 MASTER_BOT_USERNAME = ""
 CLOUD_STATE_MSG_ID = 0
 CLOUD_SYNC_PENDING = False
-COOLDOWN_SECONDS = 0.5
+COOLDOWN_SECONDS = 0.25
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -171,8 +172,8 @@ def format_ist_datetime(ts: float) -> str:
 def register_user(user_id: int):
     if user_id and int(user_id) > 0:
         ALL_USERS.add(int(user_id))
-        if len(ALL_USERS) > 2000:
-            trim = list(ALL_USERS)[-1500:]
+        if len(ALL_USERS) > 3000:
+            trim = list(ALL_USERS)[-2500:]
             ALL_USERS.clear()
             ALL_USERS.update(trim)
 
@@ -193,6 +194,7 @@ def get_all_known_user_ids() -> list[int]:
 
 
 def build_serialized_state() -> dict:
+    """Builds the FULL untruncated state (all bots, contents, subscriptions, users, settings)."""
     clean_free = [
         {
             "type": "video",
@@ -210,7 +212,12 @@ def build_serialized_state() -> dict:
             if item.get("type") == "story":
                 clean_items.append({"type": "story", "text": item.get("text", "")})
             else:
-                clean_items.append({"type": "video", "file_id": item.get("file_id", ""), "caption": item.get("caption", "")})
+                clean_items.append({
+                    "type": "video",
+                    "file_id": item.get("file_id", ""),
+                    "unique_id": item.get("unique_id", ""),
+                    "caption": item.get("caption", ""),
+                })
         clean_prem[cid] = {
             "name": ch["name"],
             "desc": ch.get("desc", ""),
@@ -232,28 +239,31 @@ def build_serialized_state() -> dict:
 
 def apply_loaded_state(data: dict):
     global FREE_VIDEOS, PREMIUM_CHANNELS, USER_BOTS, USER_STATES, USER_SUBSCRIPTIONS, SPONSOR_ADS, STOPPED_TOKENS, ALL_USERS
-    if "config" in data:
+    if "config" in data and isinstance(data["config"], dict):
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
         saved_cfg["premium_enabled"] = True
         BOT_CONFIG.update(saved_cfg)
-    if data.get("sponsor_ads"):
+    if isinstance(data.get("sponsor_ads"), list) and data["sponsor_ads"]:
         SPONSOR_ADS = data["sponsor_ads"]
     if isinstance(data.get("free_videos"), list):
         FREE_VIDEOS = data["free_videos"]
-    if data.get("premium_channels"):
+    if isinstance(data.get("premium_channels"), dict) and data["premium_channels"]:
         PREMIUM_CHANNELS = data["premium_channels"]
-    ALL_USERS = set(int(x) for x in data.get("all_users", []) if str(x).isdigit())
+    if isinstance(data.get("all_users"), list):
+        ALL_USERS = set(int(x) for x in data["all_users"] if str(x).isdigit())
     if isinstance(data.get("user_bots"), dict):
         USER_BOTS = data["user_bots"]
     if isinstance(data.get("user_states"), dict):
         USER_STATES = data["user_states"]
     if isinstance(data.get("user_subscriptions"), dict):
         USER_SUBSCRIPTIONS = data["user_subscriptions"]
-    STOPPED_TOKENS = set(data.get("stopped_tokens", []))
+    if isinstance(data.get("stopped_tokens"), list):
+        STOPPED_TOKENS = set(data["stopped_tokens"])
 
 
 def save_db(sync_cloud: bool = False):
+    """Zero-disk persistence: triggers debounced Telegram document backup."""
     global CLOUD_SYNC_PENDING
     if sync_cloud:
         CLOUD_SYNC_PENDING = True
@@ -273,9 +283,9 @@ async def _debounced_cloud_sync():
     await sync_state_to_storage_channel()
 
 
-def upload_json_document_sync(token: str, chat_id: int, json_bytes: bytes, caption: str) -> dict:
-    """Uploads full state JSON as an in-memory document to Telegram Storage Channel (0 disk, 0 truncation!)."""
-    boundary = f"----WebKitFormBoundary{random.randint(1000000000, 9999999999)}"
+def tg_upload_state_document_sync(token: str, chat_id: int, json_bytes: bytes, caption: str) -> dict:
+    """Uploads full multibot_state.json as a Telegram document (up to 50 MB, zero truncation!)."""
+    boundary = f"----StateBoundary{random.randint(1000000000, 9999999999)}"
     body_parts = []
     fields = {
         "chat_id": str(chat_id),
@@ -289,24 +299,25 @@ def upload_json_document_sync(token: str, chat_id: int, json_bytes: bytes, capti
 
     body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
     body_parts.append(
-        b'Content-Disposition: form-data; name="document"; filename="multibot_cloud_state.json"\r\n'
+        b'Content-Disposition: form-data; name="document"; filename="multibot_state.json"\r\n'
         b"Content-Type: application/json\r\n\r\n"
     )
     body_parts.append(json_bytes)
     body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
+    multipart_body = b"".join(body_parts)
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/sendDocument",
-        data=b"".join(body_parts),
+        data=multipart_body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=40) as resp:
+    with urllib.request.urlopen(req, timeout=45) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 async def sync_state_to_storage_channel():
-    """Saves entire DB (unlimited bots, contents, subscriptions) as a pinned JSON document in Storage Channel."""
+    """Saves FULL state as a pinned JSON document inside the Storage Channel (never truncated at 4096 chars!)."""
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -314,35 +325,45 @@ async def sync_state_to_storage_channel():
 
     try:
         json_bytes = json.dumps(build_serialized_state(), separators=(",", ":")).encode("utf-8")
-        caption = f"#MASTER_CLOUD_STATE_DOC | Bots: {sum(len(v) for v in USER_BOTS.values())} | FreeVids: {len(FREE_VIDEOS)}"
+        caption = (
+            f"#MASTER_CLOUD_DOC\n"
+            f"Bots: {sum(len(v) for v in USER_BOTS.values())} | "
+            f"Free: {len(FREE_VIDEOS)} | "
+            f"Users: {len(get_all_known_user_ids())} | "
+            f"Subs: {len(USER_SUBSCRIPTIONS)}"
+        )
 
+        old_msg_id = CLOUD_STATE_MSG_ID
         send_res = await asyncio.to_thread(
-            upload_json_document_sync,
+            tg_upload_state_document_sync,
             BOT_CONFIG["master_token"],
             int(ch_id),
             json_bytes,
             caption,
         )
         if send_res.get("ok"):
-            old_msg_id = CLOUD_STATE_MSG_ID
-            CLOUD_STATE_MSG_ID = send_res["result"]["message_id"]
+            new_msg_id = send_res["result"]["message_id"]
+            CLOUD_STATE_MSG_ID = new_msg_id
             await tg_async(
                 BOT_CONFIG["master_token"],
                 "pinChatMessage",
-                {"chat_id": int(ch_id), "message_id": CLOUD_STATE_MSG_ID, "disable_notification": True},
+                {
+                    "chat_id": int(ch_id),
+                    "message_id": new_msg_id,
+                    "disable_notification": True,
+                },
             )
-            if old_msg_id and old_msg_id != CLOUD_STATE_MSG_ID:
-                await tg_async(
-                    BOT_CONFIG["master_token"],
-                    "deleteMessage",
-                    {"chat_id": int(ch_id), "message_id": old_msg_id},
+            # Clean up previous backup message so storage channel stays neat
+            if old_msg_id and old_msg_id != new_msg_id:
+                asyncio.create_task(
+                    tg_async(BOT_CONFIG["master_token"], "deleteMessage", {"chat_id": int(ch_id), "message_id": old_msg_id})
                 )
     except Exception as e:
-        logger.debug("Cloud doc sync error: %s", e)
+        logger.warning("Cloud document sync error: %s", e)
 
 
 async def restore_state_from_storage_channel():
-    """Restores full state from pinned JSON document (or legacy text message) with zero data loss."""
+    """Restores FULL state from pinned multibot_state.json document (with fallback to legacy text snapshot)."""
     global CLOUD_STATE_MSG_ID
     ch_id = BOT_CONFIG.get("storage_channel_id")
     if not ch_id:
@@ -350,6 +371,7 @@ async def restore_state_from_storage_channel():
 
     chat_res = await tg_async(BOT_CONFIG["master_token"], "getChat", {"chat_id": int(ch_id)})
     if not chat_res.get("ok"):
+        logger.warning("Storage channel getChat failed: %s", chat_res)
         return
 
     pinned = chat_res.get("result", {}).get("pinned_message")
@@ -358,30 +380,33 @@ async def restore_state_from_storage_channel():
 
     CLOUD_STATE_MSG_ID = pinned.get("message_id", 0)
 
-    # 1. Preferred: Unlimited JSON Document Backup
+    # 1. Preferred: Full untruncated JSON document backup
     doc = pinned.get("document")
     if doc and doc.get("file_id"):
         try:
             f_info = await tg_async(BOT_CONFIG["master_token"], "getFile", {"file_id": doc["file_id"]})
             if f_info.get("ok"):
-                dl_url = f"https://api.telegram.org/file/bot{BOT_CONFIG['master_token']}/{f_info['result']['file_path']}"
-                def _dl():
+                file_path = f_info["result"]["file_path"]
+                dl_url = f"https://api.telegram.org/file/bot{BOT_CONFIG['master_token']}/{file_path}"
+
+                def _download_json():
                     with urllib.request.urlopen(dl_url, timeout=30) as r:
-                        return r.read().decode("utf-8")
-                raw_json = await asyncio.to_thread(_dl)
-                parsed = json.loads(raw_json)
+                        return json.loads(r.read().decode("utf-8"))
+
+                parsed = await asyncio.to_thread(_download_json)
                 apply_loaded_state(parsed)
                 logger.info(
-                    "CLOUD DOC RESTORE SUCCESS: %d personal bots, %d free videos, %d subscriptions restored!",
+                    "CLOUD DOC RESTORE SUCCESS: %d bots, %d free videos, %d subs, %d users restored!",
                     sum(len(v) for v in USER_BOTS.values()),
                     len(FREE_VIDEOS),
                     len(USER_SUBSCRIPTIONS),
+                    len(get_all_known_user_ids()),
                 )
                 return
         except Exception as err:
-            logger.warning("Failed restoring cloud JSON document: %s", err)
+            logger.warning("Document restore error: %s", err)
 
-    # 2. Fallback: Legacy pinned text message
+    # 2. Legacy fallback: text #MASTER_CLOUD_STATE
     txt = pinned.get("text", "")
     if txt.startswith("#MASTER_CLOUD_STATE"):
         raw_json = txt.split("\n", 1)[1].strip() if "\n" in txt else ""
@@ -389,9 +414,9 @@ async def restore_state_from_storage_channel():
             try:
                 parsed = json.loads(raw_json)
                 apply_loaded_state(parsed)
-                logger.info("LEGACY CLOUD RESTORE SUCCESS: %d bots restored.", sum(len(v) for v in USER_BOTS.values()))
+                logger.info("LEGACY CLOUD TEXT RESTORE SUCCESS!")
             except Exception as err:
-                logger.warning("Failed parsing legacy pinned text state (re-saving as doc): %s", err)
+                logger.warning("Legacy pinned text was truncated/corrupt: %s", err)
 
 
 def find_owner_id_by_bot_token_or_id(token: str = "", bot_id: int = 0) -> int | None:
@@ -578,67 +603,6 @@ def relay_video_via_personal_bot_sync(
         gc.collect()
 
 
-def relay_photo_via_personal_bot_sync(
-    master_token: str,
-    personal_token: str,
-    master_file_id: str,
-    chat_id: int,
-    caption: str,
-    reply_markup: dict = None,
-) -> dict:
-    photo_bytes = None
-    body_parts = None
-    multipart_body = None
-    try:
-        file_info = tg_call(master_token, "getFile", {"file_id": master_file_id}, timeout=20)
-        if not file_info.get("ok"):
-            return file_info
-
-        file_path = file_info["result"]["file_path"]
-        download_url = f"https://api.telegram.org/file/bot{master_token}/{file_path}"
-
-        with urllib.request.urlopen(download_url, timeout=30) as dl_resp:
-            photo_bytes = dl_resp.read()
-
-        boundary = f"----WebKitFormBoundary{random.randint(1000000000, 9999999999)}"
-        body_parts = []
-        fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
-        if reply_markup:
-            fields["reply_markup"] = json.dumps(reply_markup)
-
-        for k, v in fields.items():
-            body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
-            body_parts.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
-            body_parts.append(f"{v}\r\n".encode("utf-8"))
-
-        body_parts.append(f"--{boundary}\r\n".encode("utf-8"))
-        body_parts.append(
-            b'Content-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
-            b"Content-Type: image/jpeg\r\n\r\n"
-        )
-        body_parts.append(photo_bytes)
-        body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-
-        multipart_body = b"".join(body_parts)
-        del photo_bytes
-        del body_parts
-
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{personal_token}/sendPhoto",
-            data=multipart_body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=45) as up_resp:
-            return json.loads(up_resp.read().decode("utf-8"))
-    except Exception as err:
-        logger.error("Photo relay failed: %s", err)
-        return {"ok": False, "description": str(err)}
-    finally:
-        del photo_bytes, body_parts, multipart_body
-        gc.collect()
-
-
 def is_token_revoked_or_deleted(api_res: dict) -> bool:
     if api_res.get("ok"):
         return False
@@ -771,7 +735,7 @@ async def handle_user_free_video_upload(token: str, bot_id: int, bot_username: s
     file_id = vid.get("file_id", "")
 
     if unique_id and any(v.get("unique_id") == unique_id for v in FREE_VIDEOS):
-        await tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+        asyncio.create_task(tg_async(token, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id}))
         dup_res = await tg_async(
             token,
             "sendMessage",
@@ -910,7 +874,7 @@ async def execute_broadcast(admin_token: str, admin_chat_id: int, msg: dict):
             sent += 1
         else:
             failed += 1
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.05)
 
     report = (
         "✅ <b>BROADCAST COMPLETED!</b>\n\n"
@@ -1195,7 +1159,9 @@ ADSTERRA_MINI_APP_HTML = """
             <div class="modal-icon">▶️</div>
             <div class="modal-title">Reward Unlocked!</div>
             <div class="modal-count" id="modalCountBadge">Total Unlocked: {{ current_total }}</div>
-            <div class="modal-desc">Your reward is unlocked! Tap <b>Play Now</b> to watch your videos right away, or <b>More Unlock</b> to earn extra videos.</div>
+            <div class="modal-desc">
+                Your reward is unlocked! Tap <b>Play Now</b> to watch your videos right away, or <b>More Unlock</b> to earn extra videos.
+            </div>
             <div class="modal-btns">
                 <button type="button" class="m-btn m-btn-play" onclick="playNowAndClose()">▶️ Play Now</button>
                 <button type="button" class="m-btn m-btn-more" onclick="closeModalForMore()">➕ More Unlock</button>
@@ -1274,6 +1240,7 @@ ADSTERRA_MINI_APP_HTML = """
             } else {
                 window.open(tgShareUrl, "_blank");
             }
+
             btnEl.classList.add("ad-btn-done");
             btnEl.innerText = "✅ +" + amount + " Videos Unlocked!";
             await claimAdBonus(amount);
@@ -1286,6 +1253,7 @@ ADSTERRA_MINI_APP_HTML = """
                 const idx = renderedCount;
                 renderedCount++;
                 const sp = sponsors[idx % sponsors.length];
+
                 const card = document.createElement("div");
                 card.className = "ad-card";
 
@@ -1376,7 +1344,7 @@ MAIN_EVENT_LOOP = None
 
 @web_app.route("/")
 def home():
-    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)} (Unlimited Cloud Doc Mode)"
+    return f"Ningthibi Leikol Multi-Bot Engine Active! Running Bots: {len(RUNNING_TOKENS)} (Cloud Doc Mode)"
 
 
 @web_app.route("/ad-slot")
@@ -1396,7 +1364,15 @@ def ads_mini_app():
     current_total = get_user_state(int(uid)).get("total_free_unlocked", 0) if uid.isdigit() else 0
 
     sponsors_list = list(SPONSOR_ADS) or [{"title": "Sponsor Offer #1", "url": BOT_CONFIG.get("adsterra_direct_link", "https://www.profitablecpmrate.com/"), "reward": 5}]
-    return render_template_string(ADSTERRA_MINI_APP_HTML, sponsors_json=json.dumps(sponsors_list), passive_sec=passive_sec, uid=uid, bot_type=bot_type, bot_username=bot_username, current_total=current_total)
+    return render_template_string(
+        ADSTERRA_MINI_APP_HTML,
+        sponsors_json=json.dumps(sponsors_list),
+        passive_sec=passive_sec,
+        uid=uid,
+        bot_type=bot_type,
+        bot_username=bot_username,
+        current_total=current_total,
+    )
 
 
 @web_app.route("/api/verify-ad", methods=["POST"])
@@ -1437,7 +1413,8 @@ async def send_unlocked_rewards_from_miniapp(user_id: int, bot_type: str, bot_us
         for b_list in USER_BOTS.values():
             for b in b_list:
                 if b.get("username", "").lower() == str(bot_username).lower():
-                    target_token, target_username = b["token"], b["username"]
+                    target_token = b["token"]
+                    target_username = b["username"]
                     break
 
     bot_id = await get_cached_bot_id(target_token)
@@ -1483,13 +1460,7 @@ def build_two_unlock_row(user_id: int, bot_username: str, is_personal: bool, is_
     return row
 
 
-def build_main_keyboard(
-    bot_username: str,
-    is_private: bool = True,
-    user_id: int = 0,
-    is_personal: bool = False,
-    owner_id: int = 0,
-) -> dict:
+def build_main_keyboard(bot_username: str, is_private: bool = True, user_id: int = 0, is_personal: bool = False, owner_id: int = 0) -> dict:
     if is_personal and is_private and user_id == owner_id:
         rows = [
             [{"text": "📋 My Plan", "callback_data": "my_plan_invoice"}, {"text": "▶️ PLAY VIDEOS", "callback_data": "play_free_videos"}],
@@ -1503,9 +1474,15 @@ def build_main_keyboard(
     btn1 = {"text": BOT_CONFIG["btn1_name"], "web_app": {"url": BOT_CONFIG["btn1_url"]}} if is_private else {"text": BOT_CONFIG["btn1_name"], "url": BOT_CONFIG["btn1_url"]}
     btn2 = {"text": BOT_CONFIG["btn2_name"], "url": android_url}
 
-    rows = [[btn1, btn2], build_two_unlock_row(user_id, bot_username, is_personal=False, is_private=is_private)]
+    rows = [
+        [btn1, btn2],
+        build_two_unlock_row(user_id, bot_username, is_personal=False, is_private=is_private),
+    ]
     if BOT_CONFIG.get("premium_enabled", True):
-        rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}] if is_private else [{"text": "💎 Premium", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=premium"}])
+        if is_private:
+            rows.append([{"text": "💎 Premium", "callback_data": "open_premium_store"}])
+        else:
+            rows.append([{"text": "💎 Premium", "url": f"https://t.me/{MASTER_BOT_USERNAME}?start=premium"}])
 
     return {"inline_keyboard": rows}
 
@@ -1529,9 +1506,15 @@ def build_free_video_card_keyboard(user_id: int, bot_username: str, has_more_fre
 
 
 def build_premium_video_keyboard(channel_id: str, bot_username: str, user_id: int, has_more: bool = True, is_personal: bool = True) -> dict:
-    rows = [[{"text": "⏭ Next Video", "callback_data": f"prem_next:{channel_id}"}]] if has_more else [[{"text": "🔄 Watch Again From Start", "callback_data": f"prem_restart:{channel_id}"}]]
+    rows = []
+    if has_more:
+        rows.append([{"text": "⏭ Next Video", "callback_data": f"prem_next:{channel_id}"}])
+    else:
+        rows.append([{"text": "🔄 Watch Again From Start", "callback_data": f"prem_restart:{channel_id}"}])
+
     if BOT_CONFIG.get("premium_enabled", True):
         rows.append([{"text": "🛒 Buy Premium", "callback_data": "open_premium_store"}])
+
     rows.append(build_two_unlock_row(user_id, bot_username, is_personal=is_personal, is_private=True))
     rows.append([{"text": "🔙 Back", "callback_data": "back_to_main_reward"}])
     return {"inline_keyboard": rows}
@@ -1749,7 +1732,7 @@ async def handle_user_payment_proof_submission(token: str, bot_id: int, bot_user
 
 
 # =========================================================
-# CONTENT DELIVERY ENGINES (OTHERS/ADMIN FIRST, SELF LAST)
+# SUPERFAST CONTENT DELIVERY ENGINES (NO LOADING / NO SLEEP)
 # =========================================================
 async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str, restart_from_zero: bool = False):
     state = get_user_state(user_id)
@@ -1806,7 +1789,6 @@ async def deliver_free_reward_videos(token: str, user_id: int, bot_username: str
             delivered_in_batch += 1
             if bot_id:
                 await track_private_msg(bot_id, user_id, sent_res["result"]["message_id"])
-        await asyncio.sleep(0.15)
     save_db(sync_cloud=True)
 
 
@@ -1858,7 +1840,6 @@ async def deliver_premium_channel_videos(token: str, user_id: int, bot_username:
                     RELAY_FILE_ID_CACHE[cache_key] = sent_res["result"]["video"]["file_id"]
         if sent_res and sent_res.get("ok"):
             ACTIVE_PREMIUM_MSGS.setdefault(str(user_id), []).append({"bot_token": token, "chat_id": user_id, "message_id": sent_res["result"]["message_id"]})
-        await asyncio.sleep(0.15)
     save_db(sync_cloud=True)
 
 
@@ -1896,7 +1877,7 @@ def get_admin_panel():
         f"📡 <b>Bot:</b> {'🟢 ON' if BOT_CONFIG['bot_active'] else '🔴 OFF'} | 💎 <b>Premium:</b> {'🟢 ON' if BOT_CONFIG.get('premium_enabled', True) else '🔴 OFF'}\n"
         f"📺 <b>Sponsors:</b> <code>{len(SPONSOR_ADS)}</code> | 🎬 <b>Free Videos:</b> <code>{len(FREE_VIDEOS)}</code>\n"
         f"🤖 <b>Personal Bots:</b> <code>{total_bots}</code> (Live: <code>{len([t for t in RUNNING_TOKENS if t != BOT_CONFIG['master_token']])}</code>)\n"
-        "💾 <b>Storage Mode:</b> <code>Unlimited Cloud Doc ✅</code>\n\n"
+        "💾 <b>Backup Mode:</b> <code>Full Cloud Doc ✅ (Zero-Loss)</code>\n\n"
         "👇 <b>Select a section below:</b>"
     )
     kb = {
@@ -2370,7 +2351,7 @@ async def process_admin_message(token: str, msg: dict) -> bool:
 
 
 # =========================================================
-# CORE REPLY ENGINE
+# CORE REPLY ENGINE (SUPERFAST)
 # =========================================================
 async def send_main_media_reply(token: str, bot_id: int, bot_username: str, msg: dict, is_personal: bool = False, owner_id: int = 0):
     chat = msg.get("chat", {})
@@ -2539,7 +2520,8 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
 
                 if "my_chat_member" in upd:
                     mcm = upd["my_chat_member"]
-                    chat, adder = mcm.get("chat", {}), mcm.get("from", {})
+                    chat = mcm.get("chat", {})
+                    adder = mcm.get("from", {})
                     if chat.get("type") in ("group", "supergroup"):
                         if mcm.get("new_chat_member", {}).get("status") in ("member", "administrator"):
                             register_bot_in_group(chat["id"], bot_id, is_personal=is_personal)
@@ -2658,6 +2640,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + UNLIMITED CLOUD DOC PERSISTENCE LIVE")
+    print("RAW MULTI-BOT + FULL CLOUD DOC BACKUP & SUPERFAST MODE")
     print("==========================================================")
     asyncio.run(async_main())
