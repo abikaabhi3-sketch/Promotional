@@ -144,6 +144,7 @@ ADMIN_CHAT_BRIDGE = {}
 ADMIN_ACTIVE_REPLY_TARGET = {}
 ADMIN_PANEL_MSGS = []
 RELAY_FILE_ID_CACHE = {}
+PROCESSED_UPDATE_IDS = set()  # Prevents duplicate update processing!
 
 RUNNING_TOKENS = set()
 STOPPED_TOKENS = set()
@@ -154,12 +155,13 @@ PRIVATE_BOT_MSGS = {}
 
 media_toggle = {}
 user_cooldown = {}
+cb_cooldown = {}
 admin_pending_action = {}
 MASTER_BOT_ID = 0
 MASTER_BOT_USERNAME = ""
 CLOUD_STATE_MSG_ID = 0
 CLOUD_SYNC_PENDING = False
-COOLDOWN_SECONDS = 0.2
+COOLDOWN_SECONDS = 1.0
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -239,7 +241,6 @@ def apply_loaded_state(data: dict):
     if "config" in data:
         saved_cfg = data["config"]
         saved_cfg["master_token"] = MASTER_TOKEN
-        # Respect exact saved premium_enabled flag so Enable/Disable persists properly!
         if "premium_enabled" not in saved_cfg:
             saved_cfg["premium_enabled"] = True
         BOT_CONFIG.update(saved_cfg)
@@ -413,9 +414,11 @@ def find_bot_record_by_id(bot_id: int) -> tuple[int | None, dict | None]:
 
 
 def cleanup_memory():
-    for store in (media_toggle, user_cooldown, GROUP_LAST_MSG, PRIVATE_BOT_MSGS, ADMIN_CHAT_BRIDGE):
+    for store in (media_toggle, user_cooldown, cb_cooldown, GROUP_LAST_MSG, PRIVATE_BOT_MSGS, ADMIN_CHAT_BRIDGE):
         if len(store) > MAX_CACHE_SIZE:
             store.clear()
+    if len(PROCESSED_UPDATE_IDS) > 1000:
+        PROCESSED_UPDATE_IDS.clear()
     if len(RELAY_FILE_ID_CACHE) > MAX_FILE_ID_CACHE:
         keep = list(RELAY_FILE_ID_CACHE.items())[-400:]
         RELAY_FILE_ID_CACHE.clear()
@@ -470,7 +473,6 @@ def generate_suggested_bot_identity(first_name: str):
 
 
 def parse_plans_text(raw_text: str) -> list[dict]:
-    """Flexible plan parser supporting formats like '1 Month | 30 | ₹199' or '3 Months | 90 days | 499'."""
     parsed = []
     for line in raw_text.splitlines():
         line = line.strip()
@@ -703,7 +705,6 @@ async def ensure_persistent_personal_bottom_menu(token: str, bot_id: int, owner_
 
 
 async def refresh_all_personal_bottom_menus():
-    """Refreshes active Personal Bot bottom menus live whenever Premium is toggled ON/OFF."""
     for uid_str, bots in list(USER_BOTS.items()):
         for b in bots:
             tok = b.get("token")
@@ -2504,7 +2505,7 @@ async def process_managed_bot_creation(update_obj: dict):
 
 
 # =========================================================
-# UNIVERSAL POLLING WORKER
+# UNIVERSAL POLLING WORKER (DEDUPLICATION + CONFLICT GUARD)
 # =========================================================
 async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", is_personal: bool = False, drop_old: bool = False):
     if is_personal and token in STOPPED_TOKENS:
@@ -2535,6 +2536,11 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
         try:
             updates_res = await tg_async(token, "getUpdates", {"offset": offset, "timeout": 15, "allowed_updates": ALL_ALLOWED_UPDATES}, timeout=20)
             if not updates_res.get("ok"):
+                err_code = updates_res.get("error_code")
+                if err_code == 409:
+                    logger.warning("409 Conflict on @%s: Another old bot instance is running with the same token! Stop the old instance.", bot_username)
+                    await asyncio.sleep(5)
+                    continue
                 if is_personal and is_token_revoked_or_deleted(updates_res):
                     await handle_personal_bot_deleted(owner_id, token, bot_username, notify_user=True)
                     break
@@ -2542,7 +2548,15 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
                 continue
 
             for upd in updates_res.get("result", []):
-                offset = upd["update_id"] + 1
+                upd_id = upd["update_id"]
+                offset = upd_id + 1
+
+                # Deduplicate identical updates inside this process
+                dedup_key = f"{bot_id}:{upd_id}"
+                if dedup_key in PROCESSED_UPDATE_IDS:
+                    continue
+                PROCESSED_UPDATE_IDS.add(dedup_key)
+
                 if not is_personal and ("managed_bot" in upd or "managed_bot_created" in upd.get("message", {})):
                     await process_managed_bot_creation(upd)
                     continue
@@ -2553,6 +2567,14 @@ async def bot_polling_worker(token: str, owner_id: int, bot_username: str = "", 
                     uid, first_name = from_user.get("id"), from_user.get("first_name", "Friend")
                     register_user(uid)
                     c_chat_id, c_msg_id = cq.get("message", {}).get("chat", {}).get("id"), cq.get("message", {}).get("message_id")
+
+                    # Prevent rapid double-tap duplicate replies
+                    cb_key = f"{bot_id}:{uid}:{cb_data}"
+                    now = time.time()
+                    if now - cb_cooldown.get(cb_key, 0) < 0.8:
+                        await tg_async(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+                        continue
+                    cb_cooldown[cb_key] = now
 
                     if not is_personal and cb_data.startswith("adm:") and uid == ADMIN_ID:
                         await handle_admin_callback(token, c_chat_id, c_msg_id, cb_id, cb_data)
@@ -2688,6 +2710,6 @@ async def async_main():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     print("==========================================================")
-    print("RAW MULTI-BOT + LIVE PREMIUM TOGGLE & MEDIA REPLY LIVE")
+    print("RAW MULTI-BOT + DEDUP & CONFLICT-SAFE ENGINE LIVE")
     print("==========================================================")
     asyncio.run(async_main())
